@@ -16,8 +16,8 @@ from usb_marker import compile_tools, current, paired_session, stamp, REPORTS, I
 from hs03_backup import save_backup
 
 # Private, locally built release. Never accepts an arbitrary firmware file.
-RELEASE=PRIVATE/'hs03-liteos-L3'
-CUSTOM='38e17d93f1bb45f40ba7cb00984b24cfe9c632ad4a5ad64fa0fa68efa6fa2da2'
+RELEASE=PRIVATE/'hs03-liteos-L4'
+CUSTOM='8d545c30213534f74106d0823dfde6a74c01f530eeeb96c167f6fb60309e1866'
 PORT=34668544
 
 
@@ -111,7 +111,7 @@ def capture(report,log):
 def execute(mode,report,log):
     factory()
     candidate=custom() if mode=='custom' else None
-    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L3，配对热点免密，手动 IP。','backup':'只读备份。'}[mode])
+    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L4，配对热点免密，手动 IP。','backup':'只读备份。'}[mode])
     dest,source=capture(report,log)
     if mode=='backup':return
     log('第一次完成。请保持连接，等待第二次上电提示。')
@@ -127,7 +127,7 @@ def execute(mode,report,log):
         transport(work,log,mode,report,plan)
     log('写入和两轮整片回读通过。请解除短接，断电后正常上电。')
     if mode=='custom':
-        print('先忽略旧的 HS03-Setup。按配对键约 5 秒后松开，连接免密热点 HS03-Setup。')
+        print('按配对键约 5 秒后松开，连接新的免密热点 HS03-Local。')
         print('手机手动设 192.168.43.2/24，网关 192.168.43.1，打开 http://192.168.43.1/')
         print('热点开放约两分钟，表单明文传输，请在可信环境操作。',flush=True)
     (dest/'written.json').write_text(json.dumps(dict(target=mode,sha256=plan['after'],at=stamp()),indent=2)+'\n')

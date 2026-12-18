@@ -28,6 +28,7 @@ def make_app(dest):
         changes.append(['endpoint',hex(pos),4])
     # ARM calls into the former scan worker. BLX includes destination bit 1.
     for pos,expected,name,thumb in (
+        (0x2a44c,(0xe5832034,0xe583203c,0xe5832028),'pairing_rf',False),
         (0x2ac28,(0xe30d1624,0xe3090580,0xe344104f),'before_sta',False),
         (0x23a60,(0xe5d03000,0xe3530000,0x1a000008),'pair_request',False),
         (0x22e6c,(0xeb002051,0xeaffffcc,0xe92d4830),'disconnect_if_active',False),

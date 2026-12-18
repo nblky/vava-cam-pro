@@ -32,6 +32,9 @@ extern const char page[],page_end[];
 #define TICKS WORD(0x4083a3f8u)
 #define CANCEL WORD(0x4069c238u)
 #define STA_READY ((void *)0x408241ccu)
+#define RF_PM WORD(0x40812ba0u)
+#define RF_DTIM WORD(0x40812b9cu)
+#define LIVE_PM WORD(0x40812b24u)
 #define EXTRA __attribute__((section(".pairtext"),noinline))
 
 /* Replaces only the AP-enabled callback's helper. Keep the address that
@@ -190,30 +193,31 @@ static int setup(struct workspace *w) {
     u32 begin=TICKS;
     void *nic=netif_find("wlan0");
     if(!nic)return 0;
-    if(WORD(0x40812748)) {
+    int late=WORD(0x40812748)!=0;
+    if(late) {
         /* The button may also arrive after ordinary station startup. */
         dhcp_stop(nic);
         if(wpa_stop())return 0;
         sleep_ms(300);
     }
     if(WORD(0x40812748) || WORD(0x40812758) || CANCEL)return 0;
-    static const char name[32]="HS03-Setup";
-    const char *args[]={"6",name,"0","","none"};
-    /* Snapshot the Hi1131 switch before the AP window. Only change it if on.
-     * The board can boot with the switch already off. */
-    int was_on=WORD(0x40812b24)==1;
-    if(was_on)set_wifi_pm(0);
-    start_ap(5,args);
+    static const char name[32]="HS03-Local";
+    int early=RF_PM==0 && RF_DTIM==1;
+    int was_on=LIVE_PM==1;
+    /* The interval lets a stock Wi-Fi scan distinguish the boot paths
+     * without UART, changing the SSID or transmitting any user data. */
+    const char *interval=early?"100":late?"102":"101";
+    if(was_on && (set_wifi_pm(0) || LIVE_PM))interval="103";
+    const char *args[]={"6",name,"0","[HT20]","none",interval};
+    start_ap(6,args);
     sleep_ms(1200);
-    if(!WORD(0x40812758)) {
-        if(was_on)set_wifi_pm(1);
-        return 0;
-    }
-    int accepted=serve(w,begin);
+    int running=WORD(0x40812758)!=0;
+    int accepted=running && serve(w,begin);
     u32 trial=TICKS;
     sleep_ms(350);
-    int stopped=stop_ap();
-    if(was_on)set_wifi_pm(1);
+    int stopped=!running || stop_ap();
+    if(early){RF_PM=1;RF_DTIM=10;}
+    if(early || was_on)set_wifi_pm(1);
     if(stopped || WORD(0x40812758) || !accepted || CANCEL)return 0;
     BYTE(0x407d2d44)=0;
     /* Wait for event 3 as in the stock init, including after a fast wake. */

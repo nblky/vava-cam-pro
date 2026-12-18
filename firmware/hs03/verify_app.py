@@ -36,14 +36,15 @@ def ap_profile(app):
         elif pc in (0x4032902c,0x403290e0,0x40414260):u.mem_write(a,bytes(u.mem_read(b,c)));ret(a)
         elif pc==0x404145a4:u.mem_write(a,bytes([b])*c);ret(a)
         elif pc==0x403290a4:raise AssertionError('unexpected AP key')
-        elif pc==0x40329130:ret(0)  # no optional HT flags
+        elif pc==0x40329130:ret(a if string(b) in string(a) else 0)
     check(invoke(u,0x40020990,hook,end=0x403eab84)==0x403eab84,'hostapd start')
     conf=base+0x3000; bss=base+0x4000
     u.mem_write(conf,word(conf+0x200));u.mem_write(conf+0x200,word(bss))
     u.mem_write(conf+8,word(1));u.mem_write(bss+0x8c,word(base+0x5000))
     u.reg_write(A.UC_ARM_REG_R5,conf)
     check(invoke(u,0x40315d84,hook,end=0x40315f60)==0x40315f60,'BSS setup')
-    check(string(bss+0xc8)==b'HS03-Setup' and not u32(u,bss+0x108),'AP SSID/passphrase')
+    check(string(bss+0xc8)==b'HS03-Local' and not u32(u,bss+0x108),'AP SSID/passphrase')
+    check(u32(u,conf+0xc)&65535==101,'fallback beacon interval')
     check(not any(u32(u,bss+x) for x in (0x100,0x1a0,0x248)),'open visible AP')
     return [u32(u,bss+x) for x in (0x1a4,0x1a8,0x1c8,0x1b4)]
 
@@ -76,10 +77,13 @@ def boot_flow(app,case,paired):
     u.mem_write(0x40824090,word(paired))
     u.mem_write(0x407d2d34,word(case=='wake'))
     def hook(pc,ret,a,b,c,d):
-        if pc in (0x4002c8e4,0x40460b6c,0x404d9e58,0x40497220,0x4002a75c,0x40022e74,
+        if pc in (0x4002c8e4,0x40460b6c,0x404d9e58,0x40497220,0x40022e74,
+                  0x4002a45c,0x4002a4f8,0x4002a5c8,0x4002a71c,0x40380d4c,0x4002a580,
                   0x4001f590,0x4001f828,0x40007a44,0x4002ea24,0x403961e0,0x40380fd0):ret()
         elif pc==0x40396438:u.mem_write(a,word(2 if case=='wake' else 0));ret()
         elif pc==0x4038094c:
+            early=case in ('button','pending','both')
+            check([u32(u,0x40812b6c+x) for x in range(0x28,0x40,4)]==[1,1,1 if early else 10,int(not early),1,1],'RF profile '+case)
             check(u32(u,0x40812744)==0x4002a7f8 and u32(u,0x40812754)==0x4002a994,'callbacks')
             u.mem_write(a,word(DATA+512));events.append('driver');ret()
         elif pc==0x4030aa1c:
@@ -128,7 +132,9 @@ def scenario(app,case):
     late=case in ('late_ok','sta_busy')
     u.mem_write(0x40812748,word(late));u.mem_write(0x407d28d4,word(1))
     u.mem_write(0x407d28b0,b'CAM-SIM\0');u.mem_write(0x4083a3f8,word(0xfffffff0))
-    pm=[]; enabled=case!='no_phone'
+    early=case in ('ok','no_phone','ap_fail')
+    u.mem_write(0x40812b9c,word(1 if early else 10)+word(not early))
+    pm=[]; enabled=not early
     u.mem_write(0x40812b24,word(enabled))
     calls=[]; slots={FILE:old}; config=setup_config(u,slots,calls)
     body=b'ssid=%E6%B5%8B%E8%AF%95%2Bcam&key=A%2BB%26%3D0123&agent=192.168.118.150'
@@ -163,10 +169,13 @@ def scenario(app,case):
             check(radio==['dhcp_off'],'stop order');radio.append('sta_off')
             cpu.mem_write(0x40812748,word(case=='sta_busy'));ret()
         elif pc==0x40396ccc:
-            pm.append(a);cpu.mem_write(0x40812b24,word(a));ret()
+            pm.append(a)
+            if case=='pm_fail' and a==0:ret(-1)
+            else:cpu.mem_write(0x40812b24,word(a));ret()
         elif pc==0x4002ba80:
-            check(not u32(u,0x40812b24),'AP entered with PM enabled')
-            check(a==5 and not u32(u,0x40812748) and [string(u32(u,b+i*4)) for i in range(a)]==[b'6',b'HS03-Setup',b'0',b'',b'none'],'AP args')
+            check(bool(u32(u,0x40812b24))==(case=='pm_fail'),'AP PM state')
+            interval=b'103' if case=='pm_fail' else b'100' if early else b'102' if late else b'101'
+            check(a==6 and not u32(u,0x40812748) and [string(u32(u,b+i*4)) for i in range(a)]==[b'6',b'HS03-Local',b'0',b'[HT20]',b'none',interval],'AP args')
             check(radio==(['dhcp_off','sta_off'] if late else []),'STA to AP')
             radio.append('ap')
             cpu.mem_write(0x40812758,word(case!='ap_fail'));ret()
@@ -188,7 +197,7 @@ def scenario(app,case):
             check((str(IPv4Address(buf(b+4,4))),int.from_bytes(buf(b+2,2),'big'))==target,'socket destination')
             ret(-1 if case=='offline' and pc==0x404678c0 else 0)
         elif pc==0x40467288:
-            if len(accepts)==2 or case=='no_phone':tick(100);ret(-1)
+            if len(accepts)==2 or case=='no_phone' or (case=='pm_fail' and accepts):tick(100);ret(-1)
             else:
                 cpu.mem_write(b+4,IPv4Address('192.168.43.2').packed);accepts.append(True);ret(256+len(accepts))
         elif pc==0x404681a8:
@@ -213,7 +222,8 @@ def scenario(app,case):
     u.emu_start(0x40020990,HALT,count=500000)
     success=case in ('ok','late_ok')
     check(u.reg_read(A.UC_ARM_REG_PC)==HALT and result==[int(success)],f'{case} result {result}')
-    check(pm==([0,1] if enabled and case!='sta_busy' else []),'PM restore '+case)
+    check(pm==([] if case=='sta_busy' else [1] if early else [0,1]),'PM restore '+case)
+    check(u32(u,0x40812ba0)==1 and u32(u,0x40812b9c)==10,'RF defaults restored')
     if case not in ('sta_busy','ap_fail','no_phone'):
         check(gzip.decompress(tx[257].split(b'\r\n\r\n')[1])==(HERE/'index.html').read_bytes(),'web page')
     if case=='no_phone':check(radio==['ap','ap_off'] and 12000<=((u32(u,0x4083a3f8)-0xfffffff0)&0xffffffff)<12500,'setup timeout')
@@ -227,7 +237,7 @@ def scenario(app,case):
 
 def verify(image):
     app=decode(image)
-    cases=['ok','late_ok','no_phone','origin','bad_length','short_body','bad_ip','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail','ap_busy','sta_timeout']
+    cases=['ok','late_ok','no_phone','origin','bad_length','short_body','bad_ip','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail','ap_busy','sta_timeout','pm_fail']
     profile=ap_profile(app)
     check(profile==[0,4,1,1],'open BSS, no WPA or ciphers')
     callbacks=['up','down','no_nic','up_fail','home']
