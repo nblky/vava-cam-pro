@@ -119,7 +119,7 @@ def boot_flow(app,case,paired):
     check(u.reg_read(A.UC_ARM_REG_SP)==0x40f00000,'boot stack')
 
 
-def scenario(app,case):
+def scenario(app,case,*,browser_request=None,replies=None):
     u=arm(app)
     u.reg_write(A.UC_ARM_REG_FPEXC,0x40000000)
     u.reg_write(A.UC_ARM_REG_C1_C0_2,0xf00000)
@@ -140,6 +140,13 @@ def scenario(app,case):
     body=b'ssid=%E6%B5%8B%E8%AF%95%2Bcam&key=A%2BB%26%3D0123&agent=192.168.118.150'
     get=b'GET / HTTP/1.1\r\nHost: 192.168.43.1\r\n\r\n'
     post=b'POST /join HTTP/1.1\r\nHost: 192.168.43.1\r\nOrigin: http://192.168.43.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body
+    if browser_request is not None:post=browser_request
+    if case=='charset':post=post.replace(b'urlencoded\r\n',b'urlencoded; charset=UTF-8\r\n')
+    if case=='wrong_type':post=post.replace(b'urlencoded\r\n',b'urlencoded-extra\r\n')
+    if case=='null_origin':post=post.replace(b'Origin: http://192.168.43.1',b'Origin: null')
+    if case=='no_origin':post=post.replace(b'Origin: http://192.168.43.1\r\n',b'')
+    if case=='double_origin':post=post.replace(b'Origin:',b'Origin: null\r\nOrigin:')
+    if case=='bad_host':post=post.replace(b'Host: 192.168.43.1',b'Host: example.invalid')
     if case=='origin':post=post.replace(b'http://192.168.43.1',b'http://example.invalid')
     if case=='bad_length':post=post.replace(b'Content-Length: ',b'Content-Length: 1000')
     if case=='short_body':post=post[:-4]
@@ -147,7 +154,9 @@ def scenario(app,case):
     rx={257:get,258:post,259:frame(401,2),260:frame(2,0)}
     if case=='agent_reject':rx[260]=frame(2,0)[:12]+word(1)+bytes(112)
     if case=='bad_crc':rx[259]=rx[259][:-1]+b'\x01'
-    tx={i:b'' for i in rx};opened=[];result=[];heap=[];joined=[];accepts=[];radio=[]
+    forbidden=('origin','null_origin','no_origin','double_origin')
+    malformed=('bad_host','wrong_type','bad_length','short_body','bad_ip')
+    tx={i:b'' for i in rx};opened=[];result=[];heap=[];joined=[];accepts=[];radio=[];ack=[]
     def tick(n):u.mem_write(0x4083a3f8,word(u32(u,0x4083a3f8)+n))
     def buf(addr,n):return bytes(u.mem_read(addr,n))
     def string(addr):return buf(addr,32).split(b'\0')[0]
@@ -180,6 +189,7 @@ def scenario(app,case):
             radio.append('ap')
             cpu.mem_write(0x40812758,word(case!='ap_fail'));ret()
         elif pc==0x40316f34:
+            if ack:check((u32(u,0x4083a3f8)-ack[-1])&0xffffffff>=150,'AP stopped before receipt could drain')
             radio.append('ap_off');cpu.mem_write(0x40812758,word(case=='ap_busy'));ret()
         elif pc==0x4030aa1c:
             check(radio[-1]=='ap_off' and not u32(u,0x40812758) and (string(a),string(b),c)==(b'wlan0',b'hisi',0),'restart STA')
@@ -205,6 +215,8 @@ def scenario(app,case):
             if chunk:cpu.mem_write(b,chunk)
             ret(len(chunk))
         elif pc==0x40468450:
+            if a==258 and case=='send_failed':ret(-1);return
+            if a==258:ack.append(u32(u,0x4083a3f8))
             size=min(c,83);tx[a]+=buf(b,size);ret(size)
         elif pc==0x4002aefc:
             check(radio[-1]=='wait' and buf(0x407d2d1c,1)==b'\x01' and case!='sta_timeout','station ready')
@@ -220,12 +232,18 @@ def scenario(app,case):
             if case=='readback' and pc==0x4001c064:cpu.mem_write(b,bytes(4))
     u.hook_add(UC_HOOK_CODE,hook)
     u.emu_start(0x40020990,HALT,count=500000)
-    success=case in ('ok','late_ok')
+    if replies is not None:replies.update(tx)
+    success=case in ('ok','late_ok','charset')
     check(u.reg_read(A.UC_ARM_REG_PC)==HALT and result==[int(success)],f'{case} result {result}')
     check(pm==([] if case=='sta_busy' else [1] if early else [0,1]),'PM restore '+case)
     check(u32(u,0x40812ba0)==1 and u32(u,0x40812b9c)==10,'RF defaults restored')
     if case not in ('sta_busy','ap_fail','no_phone'):
-        check(gzip.decompress(tx[257].split(b'\r\n\r\n')[1])==(HERE/'index.html').read_bytes(),'web page')
+        check(gzip.decompress(tx[257].split(b'\r\n\r\n',1)[1])==(HERE/'index.html').read_bytes(),'web page')
+    if case in forbidden+malformed+('send_failed',):
+        check(not joined and 'sta' not in radio and len(opened)==1,case+' unexpected station switch')
+    if len(accepts)==2 and case!='send_failed':
+        code=403 if case in forbidden else 400 if case in malformed else 202
+        check(tx[258].startswith(f'HTTP/1.1 {code} '.encode()) and tx[258].endswith(b'Content-Length: 0\r\nConnection: close\r\n\r\n') and tx[258].count(b'HTTP/')==1,case+' HTTP response')
     if case=='no_phone':check(radio==['ap','ap_off'] and 12000<=((u32(u,0x4083a3f8)-0xfffffff0)&0xffffffff)<12500,'setup timeout')
     if success:
         check(tx[258].startswith(b'HTTP/1.1 202') and len(joined)==1,'HTTP')
@@ -237,7 +255,7 @@ def scenario(app,case):
 
 def verify(image):
     app=decode(image)
-    cases=['ok','late_ok','no_phone','origin','bad_length','short_body','bad_ip','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail','ap_busy','sta_timeout','pm_fail']
+    cases=['ok','late_ok','no_phone','origin','null_origin','no_origin','double_origin','charset','wrong_type','bad_host','bad_length','short_body','bad_ip','send_failed','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail','ap_busy','sta_timeout','pm_fail']
     profile=ap_profile(app)
     check(profile==[0,4,1,1],'open BSS, no WPA or ciphers')
     callbacks=['up','down','no_nic','up_fail','home']

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
+<meta name="referrer" content="same-origin">
 <title>HS03 相机配网</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f3f6f5;color:#16302e;font:16px/1.55 system-ui,sans-serif}main{width:min(100%,460px);margin:auto;padding:clamp(20px,6vh,64px) 22px 26px}header{display:flex;align-items:center;gap:10px;color:#126552;font-weight:650;letter-spacing:1px}svg{width:38px}h1{font-size:27px;line-height:1.3;margin:24px 0 8px}p,small{display:block;color:#49635f;font-size:14px;margin:5px 0}label{display:block;margin:18px 0 6px;font-size:15px;font-weight:600}input,button{width:100%;font:inherit;padding:12px 14px;border:1px solid #a9bfba;border-radius:10px;color:inherit}input:focus{outline:3px solid #9ae0cc;outline-offset:1px}button{background:#096651;border:none;color:white;cursor:pointer;font-weight:650;margin:20px 0 6px}button:disabled{background:#728683;cursor:default}aside{background:#e1eee9;padding:10px 13px;border-radius:8px;color:#225a4d;font-size:14px;margin-top:18px}#error{color:#982e19}section{position:relative}#toggle{position:absolute;right:5px;top:4px;color:#096651;background:white;margin:0;padding:8px;width:auto;font-size:15px}#key{padding-right:65px}
@@ -23,7 +23,7 @@
 <small>填写运行 VAVA Agent 的 NAS 或电脑的局域网 IPv4 地址。</small>
 <p id="error" role="alert"></p>
 <button type="submit" id="submit" disabled>连接并验证</button>
-<p>提交后相机会关闭热点。请将手机切回家庭 Wi-Fi，在软件基站查看结果。联网或基站验证失败时保留原设置。</p>
+<p id="status" role="status">请先在软件基站开启登记。相机热点开放约两分钟，提交后会关闭。验证通过后才保存设置。</p>
 </form>
 </main>
 <script>
@@ -32,12 +32,29 @@ const live=location.protocol==='http:'&&location.host==='192.168.43.1';
 get('preview').hidden=live;button.disabled=!live;
 get('toggle').onclick=()=>{key.type=key.type==='password'?'text':'password';get('toggle').textContent=key.type==='password'?'显示':'隐藏'};
 form.onsubmit=e=>{
- const bytes=new TextEncoder().encode(get('ssid').value).length, ip=get('agent').value.split('.');let err='';
+ e.preventDefault();
+ if(button.disabled)return;
+ const ssid=get('ssid').value,bytes=new TextEncoder().encode(ssid).length,ip=get('agent').value.split('.');let err='';
  if(!live)err='预览模式无法提交。';
- else if(bytes<1||bytes>31)err='Wi-Fi 名称需占 1 至 31 字节，一个常用汉字占 3 字节。';
+ else if(bytes<1||bytes>31||/[\x00-\x1f\x7f]/.test(ssid))err='Wi-Fi 名称需占 1 至 31 字节，一个常用汉字占 3 字节。';
  else if(!/^[ -~]{8,31}$/.test(key.value))err='密码需为 8 至 31 位可打印的 ASCII 字符。';
  else if(ip.length!==4||ip.some(x=>! /^(0|[1-9][0-9]{0,2})$/.test(x)||Number(x)>255)||!(+ip[0]===10||(+ip[0]===172&&+ip[1]>=16&&+ip[1]<32)||(+ip[0]===192&&+ip[1]===168)))err='请输入有效的局域网 IPv4 地址。';
- get('error').textContent=err;if(err)e.preventDefault();else button.disabled=true;
+ get('error').textContent=err;if(err)return;
+ const status=get('status'), req=new XMLHttpRequest();
+ const fail=msg=>{get('error').textContent=msg;button.disabled=false;button.textContent='重新提交';status.textContent=''};
+ req.open('POST','/join');req.timeout=9000;
+ req.setRequestHeader('Content-Type','application/x-www-form-urlencoded');
+ req.onload=()=>{
+  if(req.status!==202)return fail(req.status===403?'请直接用系统浏览器打开 http://192.168.43.1/ 再提交。':'相机未接受设置，请检查输入后重试。');
+  form.reset();key.type='password';get('toggle').textContent='显示';
+  for(const field of form.elements)field.disabled=true;
+  button.textContent='相机已收到';
+  status.textContent='相机将关闭热点并验证连接。请切回家庭 Wi-Fi，在软件基站查看登记结果。验证通过后才会保存。';
+  status.scrollIntoView(false);
+ };
+ req.ontimeout=req.onerror=()=>fail('未收到回执。请先查看软件基站，若未登记，请重新连接相机热点后再试。');
+ button.disabled=true;button.textContent='正在提交…';
+ req.send(new URLSearchParams(new FormData(form)).toString());
 };
 </script>
 </html>

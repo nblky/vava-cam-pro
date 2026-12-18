@@ -6,7 +6,7 @@ typedef uint32_t u32;
 struct address { uint16_t family, port; u32 ip, pad[2]; };
 struct record { u32 flags, host, slot; char ssid[32], key[32]; u32 paired; };
 _Static_assert(sizeof(struct record)==80, "pair record ABI");
-struct workspace { char req[2048]; struct setup_candidate fields; struct record previous, next; u32 frame[32], payload[18]; };
+struct workspace { char req[3072]; struct setup_candidate fields; struct record previous, next; u32 frame[32], payload[18]; };
 extern void *memset(void *,int,unsigned), *memcpy(void *,const void *,unsigned);
 extern int strcmp(const char *,const char *);
 extern void *allocate(unsigned), release(void *);
@@ -77,13 +77,15 @@ static int prefix(const char *s,const char *p) {
     }
     return 1;
 }
+enum { INVALID=0, ACCEPTED=1, REPLIED=2, FORBIDDEN=3 };
 static int request(int fd,struct workspace *w,u32 begin) {
     char *s=w->req;
+    const int limit=sizeof w->req-1;
     int used=0, length=0,post=0,host=0,origin=0,type=0,body=0;
     u32 opened=TICKS;
-    while(TICKS-opened<400 && TICKS-begin<12000 && !CANCEL && used<2047) {
-        int got=recv_ip(fd,s+used,2047-used,0);
-        if(got<=0)return 0;
+    while(TICKS-opened<400 && TICKS-begin<12000 && !CANCEL && used<limit) {
+        int got=recv_ip(fd,s+used,limit-used,0);
+        if(got<=0)return used?INVALID:REPLIED;
         int start=used;used+=got;
         for(int i=start;i<used;i++)if(!s[i])return 0;
         s[used]=0;
@@ -95,9 +97,15 @@ static int request(int fd,struct workspace *w,u32 begin) {
             for(int i=1;i<body-2;i++)if(s[i-1]=='\n') {
                 char *p=s+i;
                 if(prefix(p,"host:")) {if(host++ || !prefix(p,"host: 192.168.43.1\r\n"))return 0;}
-                if(prefix(p,"origin:")) {if(origin++ || !prefix(p,"origin: http://192.168.43.1\r\n"))return 0;}
+                if(prefix(p,"origin:"))origin=!origin && prefix(p,"origin: http://192.168.43.1\r\n")?1:-1;
                 if(prefix(p,"transfer-encoding:"))return 0;
-                if(prefix(p,"content-type:")) {if(type++ || !prefix(p,"content-type: application/x-www-form-urlencoded\r\n"))return 0;}
+                if(prefix(p,"content-type:")) {
+                    static const char form[]="content-type: application/x-www-form-urlencoded";
+                    if(type++ || !prefix(p,form))return INVALID;
+                    p+=sizeof form-1;
+                    if(*p==';'){p++;while(*p==' ')p++;if(!prefix(p,"charset=utf-8\r\n"))return INVALID;}
+                    else if(!prefix(p,"\r\n"))return INVALID;
+                }
                 if(prefix(p,"content-length:")) {
                     if(length)return 0;
                     p+=15;while(*p==' ')p++;
@@ -109,17 +117,21 @@ static int request(int fd,struct workspace *w,u32 begin) {
             }
             if(!host)return 0;
             if(!post) {
+                if(origin<0)return FORBIDDEN;
                 if(SEND(fd,"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Encoding: gzip\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n"))
                     send_all(fd,page,(int)((uintptr_t)page_end-(uintptr_t)page));
-                return 0;
+                return REPLIED;
             }
-            if(!origin || !type || !length)return 0;
+            if(!type || !length)return INVALID;
         }
         if(used>=body+length) {
+            /* Consume the bounded POST body before declining the origin, so
+             * closing a socket with unread data doesn't reset the response. */
+            if(origin!=1)return FORBIDDEN;
             if(used!=body+length || !setup_parse(&w->fields,s+body,length))return 0;
             memcpy(&w->next.host,w->fields.agent,4);
             if(!local(w->next.host))return 0;
-            return SEND(fd,"HTTP/1.1 202 Accepted\r\nCache-Control: no-store\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n正在验证。请切回家庭 Wi-Fi 查看软件基站。\n");
+            return SEND(fd,"HTTP/1.1 202 Accepted\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?ACCEPTED:REPLIED;
         }
     }
     return 0;
@@ -181,7 +193,12 @@ static int serve(struct workspace *w,u32 begin) {
         while(!CANCEL && TICKS-begin<12000) {
             int size=16,fd=accept_ip(server,&peer,&size);
             if(fd<0){sleep_ms(50);continue;}
-            if(size==16 && (peer.ip&0xffffff)==0x2ba8c0 && !timeout(fd,2))done=request(fd,w,begin);
+            if(size==16 && (peer.ip&0xffffff)==0x2ba8c0 && !timeout(fd,2)) {
+                int result=request(fd,w,begin);
+                if(result==INVALID)SEND(fd,"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                if(result==FORBIDDEN)SEND(fd,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                done=result==ACCEPTED;
+            }
             close_ip(fd);
             if(done)break;
         }
@@ -213,8 +230,8 @@ static int setup(struct workspace *w) {
     sleep_ms(1200);
     int running=WORD(0x40812758)!=0;
     int accepted=running && serve(w,begin);
+    sleep_ms(accepted?1500:350);
     u32 trial=TICKS;
-    sleep_ms(350);
     int stopped=!running || stop_ap();
     if(early){RF_PM=1;RF_DTIM=10;}
     if(early || was_on)set_wifi_pm(1);

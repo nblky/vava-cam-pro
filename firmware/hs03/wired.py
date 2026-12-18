@@ -16,8 +16,8 @@ from usb_marker import compile_tools, current, paired_session, stamp, REPORTS, I
 from hs03_backup import save_backup
 
 # Private, locally built release. Never accepts an arbitrary firmware file.
-RELEASE=PRIVATE/'hs03-liteos-L4'
-CUSTOM='8d545c30213534f74106d0823dfde6a74c01f530eeeb96c167f6fb60309e1866'
+RELEASE=PRIVATE/'hs03-liteos-L5'
+CUSTOM='f5d6e1831de8d70566c1fcc1cdeafd1b5a3c4448d9dddd68d17d89ecce69dee1'
 PORT=34668544
 
 
@@ -111,7 +111,7 @@ def capture(report,log):
 def execute(mode,report,log):
     factory()
     candidate=custom() if mode=='custom' else None
-    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L4，配对热点免密，手动 IP。','backup':'只读备份。'}[mode])
+    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L5，配对热点免密，手动 IP。','backup':'只读备份。'}[mode])
     dest,source=capture(report,log)
     if mode=='backup':return
     log('第一次完成。请保持连接，等待第二次上电提示。')
