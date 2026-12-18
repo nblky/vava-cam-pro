@@ -6,11 +6,8 @@ start_worker:
   ldr pc, [pc, #-4]
   .word portal
 .section .web,"a",%progbits
-.global page,page_end,ap_key
+.global page,page_end
 page:
   .incbin "/out/page.gz"
 page_end:
-ap_key:
-  .incbin "/out/ap.key"
-  .byte 0
 .section .note.GNU-stack,"",%progbits

@@ -16,8 +16,8 @@ from usb_marker import compile_tools, current, paired_session, stamp, REPORTS, I
 from hs03_backup import save_backup
 
 # Private, locally built release. Never accepts an arbitrary firmware file.
-RELEASE=PRIVATE/'hs03-liteos-L1'
-CUSTOM='1a9f6ab1dba28251a3231ae2b4aa2dc779b404702538566e886163035eff96b7'
+RELEASE=PRIVATE/'hs03-liteos-L2'
+CUSTOM='ad46a8cec7cb7bf6824688f94f4f5163f92278c55531cd759c3c84cc6ec00b95'
 PORT=34668544
 
 
@@ -111,7 +111,7 @@ def capture(report,log):
 def execute(mode,report,log):
     factory()
     candidate=custom() if mode=='custom' else None
-    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L1。','backup':'只读备份。'}[mode])
+    log({'stock':'目标为本机原厂 1.4.0.54，包括备份时的配对信息。','custom':'目标为本机 LiteOS 自制版 L2。','backup':'只读备份。'}[mode])
     dest,source=capture(report,log)
     if mode=='backup':return
     log('第一次完成。请保持连接，等待第二次上电提示。')
@@ -126,9 +126,9 @@ def execute(mode,report,log):
         check(reads(dest)==source,'现场备份变化')
         transport(work,log,mode,report,plan)
     log('写入和两轮整片回读通过。请解除短接，断电后正常上电。')
-    if mode=='custom' and sys.stdout.isatty():
+    if mode=='custom':
         print('配对键按约 5 秒后松开。热点 HS03-Setup，网页 http://192.168.43.1/')
-        print('本机专属热点密码  '+(RELEASE/'app/ap.key').read_text().strip(),flush=True)
+        print('如手机存过旧密码，请先忽略 HS03-Setup 再以密码 12345678 连接。',flush=True)
     (dest/'written.json').write_text(json.dumps(dict(target=mode,sha256=plan['after'],at=stamp()),indent=2)+'\n')
     alert('写入和双回读通过，可以正常上电。')
 

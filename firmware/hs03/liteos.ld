@@ -19,6 +19,7 @@ dhcp_stop = 0x40460684;
 dhcps_stop = 0x40460748;
 wpa_stop = 0x4030ab38;
 wpa_start = 0x4030aa1c;
+set_wifi_pm = 0x40396ccc;
 start_ap = 0x4002ba80;
 stop_ap = 0x40316f34;
 join_home = 0x4002aefc;

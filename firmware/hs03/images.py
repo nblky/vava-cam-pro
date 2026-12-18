@@ -13,6 +13,10 @@ SOURCE = PRIVATE / '20261217-191938-backup-59773'
 STOCK = '8608959fc16b3fb1beb13f8947e4c469fda9ab07960c303e8b2d8830c54ac2f6'
 R19 = '674748bf918e4a4ee2a132cd95d1d57fb79dd8722e0b01400b185c0ad93d5190'
 LITE = 'eb1e59ccccb412cbe6daa65e118a5d55e4417d77b4982e9c06a29ccd9dae0e23'
+APP_VERSIONS = {
+    'fb4ea89ca1f395d654e08d574cc27c77ac34a79bde9117a7c749c1125006b155':'L1',
+    '575c1b575a43efdc4d790e26663d6e423e161e15b5b58ad2bf90a56e81d0eca2':'L2',
+}
 BLOCK, SIZE, APP, END = 65536, 0x800000, 0x80000, 0x480000
 PAIR = 0x520000
 RES, LIMIT = 0x600000, 0x7d0000
@@ -70,15 +74,13 @@ def identify(data, original):
         return 'R19'
     if data[APP:0x500000] == original[APP:0x500000]:
         return 'stock'
-    return 'modified-or-incomplete'
+    return APP_VERSIONS.get(sha(data[APP:0x500000]),'modified-or-incomplete')
 
 
 def build_plan(snapshot, mode, candidate=None):
     original = factory()
     source = identify(snapshot,original)
     check(mode in ('stock','custom'), '未知线刷目标')
-    if candidate is not None and snapshot[APP:0x500000]==candidate[APP:0x500000]:
-        source='L1'
     new = bytearray(snapshot)
     # Restore this camera's files, including the entire 0x1c0000 /app partition.
     # A stock rollback also puts back this camera's original binding. Never

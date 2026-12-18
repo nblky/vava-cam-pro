@@ -12,6 +12,7 @@ extern int strcmp(const char *,const char *);
 extern void *allocate(unsigned), release(void *);
 extern void *netif_find(const char *);
 extern int dhcp_stop(void *), dhcps_stop(void *), wpa_stop(void), stop_ap(void);
+extern int set_wifi_pm(unsigned);
 extern int wpa_start(const char *,const char *,unsigned);
 extern void start_ap(int,const char **), join_home(const char *,const char *,int);
 extern int open_tcp(int,int,int), set_opt(int,int,int,const void *,unsigned);
@@ -21,7 +22,7 @@ extern const char *serial_number(void);
 extern u32 nonce_word(void),crc(unsigned,const void *,unsigned),parse_ip(const char *);
 extern void guest_field(u32,void *),encode_frame(void *,int,void *,unsigned),report_pair(int),restart_host(void),sleep_ms(unsigned);
 extern int pair_write(const struct record *),pair_read(void *);
-extern const char page[],page_end[],ap_key[];
+extern const char page[],page_end[];
 #define WORD(a) (*(volatile u32 *)(a))
 #define BYTE(a) (*(volatile unsigned char *)(a))
 #define PAIR ((const struct record *)0x40824044u)
@@ -183,16 +184,25 @@ static int setup(struct workspace *w) {
     sleep_ms(300);
     if(WORD(0x40812748) || CANCEL)return 0;
     static const char name[32]="HS03-Setup";
-    const char *args[]={"6",name,"0","","wpa2","aes",ap_key};
+    const char *args[]={"6",name,"0","","wpa2","aes","12345678"};
+    /* Snapshot the Hi1131 switch before the AP window. Only change it if on.
+     * The board can boot with the switch already off. */
+    int was_on=WORD(0x40812b24)==1;
+    if(was_on)set_wifi_pm(0);
     start_ap(7,args);
     sleep_ms(1200);
-    if(!WORD(0x40812758))return 0;
+    if(!WORD(0x40812758)) {
+        if(was_on)set_wifi_pm(1);
+        return 0;
+    }
     int accepted=serve(w,begin);
     u32 trial=TICKS;
     sleep_ms(350);
     nic=netif_find("wlan0");
     if(nic)dhcps_stop(nic);
-    if(stop_ap() || !accepted || CANCEL)return 0;
+    int stopped=stop_ap();
+    if(was_on)set_wifi_pm(1);
+    if(stopped || !accepted || CANCEL)return 0;
     BYTE(0x407d2d44)=0;
     BYTE(0x407d2d1c)=1;
     if(wpa_start("wlan0","hisi",0))return 0;

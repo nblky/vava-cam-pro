@@ -1,10 +1,8 @@
 import gzip
 import json
-import re
 import struct
-import sys
 import zlib
-from images import APP, END, PAIR, HERE, PRIVATE, decode, factory, sha, check
+from images import APP, END, PAIR, HERE, decode, factory, sha, check
 from package_usb import build
 from inspect_deflate import inspect_gzip
 
@@ -14,9 +12,6 @@ def make_app(dest):
     app=bytearray(decode(orig))
     check(not any(orig[PAIR+8:PAIR+12]),'Unexpected 02.conf version')
     dest.mkdir(mode=0o700,exist_ok=True)
-    key=(PRIVATE/'hs03-ap.key').read_bytes().strip()
-    check(re.fullmatch(b'[A-Za-z0-9]{20}',key),'热点口令文件不符')
-    (dest/'ap.key').write_bytes(key)
     (dest/'page.gz').write_bytes(gzip.compress((HERE/'index.html').read_bytes(),mtime=0))
     build('app',dest)
     changes=[]
@@ -31,6 +26,13 @@ def make_app(dest):
         check(struct.unpack_from('<I',app,pos)[0]==0xeb000000+((0x46a92c-pos-8)//4),'IP call')
         struct.pack_into('<I',app,pos,0xfa000000+((0x4e7480-pos-8)//4))
         changes.append(['endpoint',hex(pos),4])
+    # The stock WPA2-only branch overwrites the AES request with TKIP|CCMP.
+    # Keep WPA2-PSK and request CCMP alone for both pairwise and group keys.
+    pos=0x316ef8
+    check(struct.unpack_from('<5I',app,pos)==(0xe3a02018,0xe5843028,0xe58430c0,0xe584202c,0xeaffffb5),
+          'unexpected hostapd WPA2 branch')
+    struct.pack_into('<I',app,pos,0xe3a02010)
+    changes.append(['ap_wpa2_ccmp',hex(pos),4])
     # Suppress the stock connection traces containing credentials. Some
     # strings share their suffix with other log statements.
     for offset in (0x4fa714,0x4fbdc8,0x4fbcf8,0x4fb718,0x4fa978,0x4fc59c,0x4fe380,0x4fc00c,0x4fc0c8,0x4fbfc0,0x4fc100):
