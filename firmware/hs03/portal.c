@@ -11,9 +11,12 @@ extern void *memset(void *,int,unsigned), *memcpy(void *,const void *,unsigned);
 extern int strcmp(const char *,const char *);
 extern void *allocate(unsigned), release(void *);
 extern void *netif_find(const char *);
-extern int dhcp_stop(void *), dhcps_stop(void *), wpa_stop(void), stop_ap(void);
+extern int dhcp_stop(void *), netif_up(void *), wpa_stop(void), stop_ap(void);
+extern void notify_ip(void *,unsigned);
 extern int set_wifi_pm(unsigned);
 extern int wpa_start(const char *,const char *,unsigned);
+extern void init_completion(void *);
+extern unsigned wait_completion(void *,unsigned),ms_to_ticks(unsigned);
 extern void start_ap(int,const char **), join_home(const char *,const char *,int);
 extern int open_tcp(int,int,int), set_opt(int,int,int,const void *,unsigned);
 extern int bind_ip(int,const void *,int),listen_ip(int,int),accept_ip(int,void *,int *);
@@ -28,7 +31,15 @@ extern const char page[],page_end[];
 #define PAIR ((const struct record *)0x40824044u)
 #define TICKS WORD(0x4083a3f8u)
 #define CANCEL WORD(0x4069c238u)
+#define STA_READY ((void *)0x408241ccu)
 #define EXTRA __attribute__((section(".pairtext"),noinline))
+
+/* Replaces only the AP-enabled callback's helper. Keep the address that
+ * start_ap installed and the driver notification, omit the lease server. */
+EXTRA void static_ap_up(void) {
+    void *nic=netif_find("wlan0");
+    if(nic && !netif_up(nic))notify_ip(nic,1);
+}
 
 static int local(u32 ip) {
     return (ip&255)==10 || (ip&65535)==0xa8c0 || (ip&0xf0ff)==0x10ac;
@@ -179,17 +190,20 @@ static int setup(struct workspace *w) {
     u32 begin=TICKS;
     void *nic=netif_find("wlan0");
     if(!nic)return 0;
-    dhcp_stop(nic);
-    if(WORD(0x40812748) && wpa_stop())return 0;
-    sleep_ms(300);
-    if(WORD(0x40812748) || CANCEL)return 0;
+    if(WORD(0x40812748)) {
+        /* The button may also arrive after ordinary station startup. */
+        dhcp_stop(nic);
+        if(wpa_stop())return 0;
+        sleep_ms(300);
+    }
+    if(WORD(0x40812748) || WORD(0x40812758) || CANCEL)return 0;
     static const char name[32]="HS03-Setup";
-    const char *args[]={"6",name,"0","","wpa2","aes","12345678"};
+    const char *args[]={"6",name,"0","","none"};
     /* Snapshot the Hi1131 switch before the AP window. Only change it if on.
      * The board can boot with the switch already off. */
     int was_on=WORD(0x40812b24)==1;
     if(was_on)set_wifi_pm(0);
-    start_ap(7,args);
+    start_ap(5,args);
     sleep_ms(1200);
     if(!WORD(0x40812758)) {
         if(was_on)set_wifi_pm(1);
@@ -198,15 +212,16 @@ static int setup(struct workspace *w) {
     int accepted=serve(w,begin);
     u32 trial=TICKS;
     sleep_ms(350);
-    nic=netif_find("wlan0");
-    if(nic)dhcps_stop(nic);
     int stopped=stop_ap();
     if(was_on)set_wifi_pm(1);
-    if(stopped || !accepted || CANCEL)return 0;
+    if(stopped || WORD(0x40812758) || !accepted || CANCEL)return 0;
     BYTE(0x407d2d44)=0;
-    BYTE(0x407d2d1c)=1;
+    /* Wait for event 3 as in the stock init, including after a fast wake. */
+    BYTE(0x407d2d1c)=0;
+    init_completion(STA_READY);
     if(wpa_start("wlan0","hisi",0))return 0;
-    sleep_ms(1500);
+    if(!wait_completion(STA_READY,ms_to_ticks(4000)) || CANCEL)return 0;
+    BYTE(0x407d2d1c)=1;
     join_home(w->fields.ssid,w->fields.key,0);
     while(!CANCEL && TICKS-trial<1900) {
         if(BYTE(0x407d2d44))return register_home(w,trial);

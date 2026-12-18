@@ -26,13 +26,20 @@ def make_app(dest):
         check(struct.unpack_from('<I',app,pos)[0]==0xeb000000+((0x46a92c-pos-8)//4),'IP call')
         struct.pack_into('<I',app,pos,0xfa000000+((0x4e7480-pos-8)//4))
         changes.append(['endpoint',hex(pos),4])
-    # The stock WPA2-only branch overwrites the AES request with TKIP|CCMP.
-    # Keep WPA2-PSK and request CCMP alone for both pairwise and group keys.
-    pos=0x316ef8
-    check(struct.unpack_from('<5I',app,pos)==(0xe3a02018,0xe5843028,0xe58430c0,0xe584202c,0xeaffffb5),
-          'unexpected hostapd WPA2 branch')
-    struct.pack_into('<I',app,pos,0xe3a02010)
-    changes.append(['ap_wpa2_ccmp',hex(pos),4])
+    # ARM calls into the former scan worker. BLX includes destination bit 1.
+    for pos,expected,name,thumb in (
+        (0x2ac28,(0xe30d1624,0xe3090580,0xe344104f),'before_sta',False),
+        (0x23a60,(0xe5d03000,0xe3530000,0x1a000008),'pair_request',False),
+        (0x22e6c,(0xeb002051,0xeaffffcc,0xe92d4830),'disconnect_if_active',False),
+        (0x2a9d0,(0xeb0d5dbf,0xeb00037d,0xe1a04000),'static_ap_up',True),
+    ):
+        check(struct.unpack_from('<3I',app,pos)==expected,name+' site')
+        target=syms[name]-0x40000000
+        check(0x20998<=target<0x20be4 and target%(2 if thumb else 4)==0,name+' destination')
+        delta=target-pos-8
+        op=(0xfa000000 | ((delta&2)<<23)) if thumb else 0xeb000000
+        struct.pack_into('<I',app,pos,op | ((delta>>2)&0xffffff))
+        changes.append([name,hex(pos),4])
     # Suppress the stock connection traces containing credentials. Some
     # strings share their suffix with other log statements.
     for offset in (0x4fa714,0x4fbdc8,0x4fbcf8,0x4fb718,0x4fa978,0x4fc59c,0x4fe380,0x4fc00c,0x4fc0c8,0x4fbfc0,0x4fc100):

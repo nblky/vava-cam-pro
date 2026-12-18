@@ -8,7 +8,7 @@ import zlib
 from images import HERE, PROJECT, PAIR, check, decode, factory, sha
 sys.path.insert(0,str(PROJECT/'固件分析/tools'))
 from verify_hs03_agent_address import arm,A,HALT,UC_HOOK_CODE,PATHS,endpoint,STOCK
-from verify_hs03_ota_setup import invoke,ap_callback,word,u32,setup_config,PAIR as FILE,pair_flow
+from verify_hs03_ota_setup import invoke,word,u32,setup_config,PAIR as FILE,DATA,cstr
 
 
 def frame(cmd,slot):
@@ -16,7 +16,7 @@ def frame(cmd,slot):
     return word(0xeb000001)+word(zlib.crc32(b))+b
 
 
-def ap_profile(app, key=b'12345678'):
+def ap_profile(app):
     # Follow the actual worker through the vendor command and start routine.
     # Stop at thread creation and execute its BSS configuration separately.
     u=arm(app)
@@ -35,7 +35,7 @@ def ap_profile(app, key=b'12345678'):
         elif pc in (0x40414978,0x40329180):ret(len(string(a)))
         elif pc in (0x4032902c,0x403290e0,0x40414260):u.mem_write(a,bytes(u.mem_read(b,c)));ret(a)
         elif pc==0x404145a4:u.mem_write(a,bytes([b])*c);ret(a)
-        elif pc==0x403290a4:ret(a)  # immutable duplicate of passphrase
+        elif pc==0x403290a4:raise AssertionError('unexpected AP key')
         elif pc==0x40329130:ret(0)  # no optional HT flags
     check(invoke(u,0x40020990,hook,end=0x403eab84)==0x403eab84,'hostapd start')
     conf=base+0x3000; bss=base+0x4000
@@ -43,8 +43,76 @@ def ap_profile(app, key=b'12345678'):
     u.mem_write(conf+8,word(1));u.mem_write(bss+0x8c,word(base+0x5000))
     u.reg_write(A.UC_ARM_REG_R5,conf)
     check(invoke(u,0x40315d84,hook,end=0x40315f60)==0x40315f60,'BSS setup')
-    check(string(bss+0xc8)==b'HS03-Setup' and string(u32(u,bss+0x108))==key,'AP SSID/passphrase')
+    check(string(bss+0xc8)==b'HS03-Setup' and not u32(u,bss+0x108),'AP SSID/passphrase')
+    check(not any(u32(u,bss+x) for x in (0x100,0x1a0,0x248)),'open visible AP')
     return [u32(u,bss+x) for x in (0x1a4,0x1a8,0x1c8,0x1b4)]
+
+
+def radio_callback(app,case):
+    u=arm(app);calls=[]
+    u.mem_write(0x407d2d40,word(DATA))
+    def hook(pc,ret,a,b,c,d):
+        if pc==0x40476108:
+            check(cstr(u,a)=='wlan0','netif');ret(0 if case=='no_nic' else DATA)
+        elif pc in (0x40460704,0x40460748):raise AssertionError('DHCP server called')
+        elif pc in (0x40460544,0x4039824c,0x404604cc,0x40460684,0x40460604):
+            check(a==DATA,'netif address')
+            if pc==0x4039824c:check(b==1,'IP ready')
+            if pc==0x404604cc:check(not any(u32(u,x) for x in (b,c,d)),'IP reset')
+            calls.append(pc);ret(-1 if case=='up_fail' else 0)
+        elif pc==0x4002b7d0:ret()
+    if case=='home':
+        check(invoke(u,0x4002a7f8,hook,(1,),end=0x4041c76c)==0x4041c76c,'home DHCP callback')
+    else:
+        check(invoke(u,0x4002a994,hook,(int(case=='down'),))==HALT,'AP callback')
+    check(calls=={'up':[0x40460544,0x4039824c], 'down':[0x404604cc], 'no_nic':[],
+                  'up_fail':[0x40460544], 'home':[0x40460684,0x40460604]}[case],case+' radio')
+
+
+def boot_flow(app,case,paired):
+    # Execute the MCU dispatcher and the actual network initialization, down
+    # to thread creation. Only the OS, radio, and unrelated tasks are mocked.
+    u=arm(app);events=[]
+    u.mem_write(0x40824090,word(paired))
+    u.mem_write(0x407d2d34,word(case=='wake'))
+    def hook(pc,ret,a,b,c,d):
+        if pc in (0x4002c8e4,0x40460b6c,0x404d9e58,0x40497220,0x4002a75c,0x40022e74,
+                  0x4001f590,0x4001f828,0x40007a44,0x4002ea24,0x403961e0,0x40380fd0):ret()
+        elif pc==0x40396438:u.mem_write(a,word(2 if case=='wake' else 0));ret()
+        elif pc==0x4038094c:
+            check(u32(u,0x40812744)==0x4002a7f8 and u32(u,0x40812754)==0x4002a994,'callbacks')
+            u.mem_write(a,word(DATA+512));events.append('driver');ret()
+        elif pc==0x4030aa1c:
+            check((cstr(u,a),cstr(u,b),c)==('wlan0','hisi',0),'STA args')
+            u.mem_write(0x40812748,word(1));events.append('sta');ret()
+        elif pc==0x403eba6c:check(a==4000,'boot timeout');ret(400)
+        elif pc==0x4041c40c:
+            check((a,b)==(0x408241cc,400),'boot wait')
+            if case=='during_sta':u.mem_write(0x407d2e98,word(1))
+            events.append('wait');ret(1)
+        elif pc==0x4041a510:
+            check(c==0x40020990 and d==0x4069c238,'worker');events.append('portal');ret()
+        elif pc in (0x4002f234,0x4002afb8,0x4002aefc,0x4002e5c0):
+            events.append({0x4002f234:'hold',0x4002afb8:'disconnect',0x4002aefc:'home',0x4002e5c0:'idle'}[pc]);ret()
+        elif pc in (0x4001ac0c,0x4001becc,0x40309cf8,0x4002e75c):raise AssertionError('unexpected boot operation')
+    def packet(cmd,val):
+        u.mem_write(DATA,bytes([0,0,cmd,val]))
+        check(invoke(u,0x4002f288,hook,(0,DATA,0))==HALT,'MCU packet')
+    if case=='button':packet(0x12,1)
+    elif case=='pending':packet(0x13,0)
+    elif case=='both':packet(0x13,0);packet(0x12,1)
+    else:packet(0x12,0)
+    check(not events,'premature dispatch')
+    check(invoke(u,0x4002adac,hook)==HALT and u32(u,0x407d2d3c)==1,'network boot')
+    if case=='late':packet(0x13,0)
+    expected=['driver']
+    sta=case in ('normal','late','during_sta')
+    if sta:expected+=['sta','wait']
+    if case in ('normal','late','wake'):expected+=['home' if paired else 'idle']
+    if case not in ('normal','wake'):
+        expected+=['hold']*3+(['disconnect'] if sta and paired else [])+['portal']
+    check(events==expected and not u32(u,0x407d2e98),f'boot {case} paired={paired} {events}')
+    check(u.reg_read(A.UC_ARM_REG_SP)==0x40f00000,'boot stack')
 
 
 def scenario(app,case):
@@ -57,7 +125,8 @@ def scenario(app,case):
     old=word(zlib.crc32(previous[4:]))+previous[4:]
     u.mem_write(0x40824040,old)
     u.mem_write(0x4069c238,word(0))  # 0x40022e00, before creating the thread
-    u.mem_write(0x40812748,word(1));u.mem_write(0x407d28d4,word(1))
+    late=case in ('late_ok','sta_busy')
+    u.mem_write(0x40812748,word(late));u.mem_write(0x407d28d4,word(1))
     u.mem_write(0x407d28b0,b'CAM-SIM\0');u.mem_write(0x4083a3f8,word(0xfffffff0))
     pm=[]; enabled=case!='no_phone'
     u.mem_write(0x40812b24,word(enabled))
@@ -72,7 +141,7 @@ def scenario(app,case):
     rx={257:get,258:post,259:frame(401,2),260:frame(2,0)}
     if case=='agent_reject':rx[260]=frame(2,0)[:12]+word(1)+bytes(112)
     if case=='bad_crc':rx[259]=rx[259][:-1]+b'\x01'
-    tx={i:b'' for i in rx};opened=[];result=[];heap=[];joined=[];accepts=[]
+    tx={i:b'' for i in rx};opened=[];result=[];heap=[];joined=[];accepts=[];radio=[]
     def tick(n):u.mem_write(0x4083a3f8,word(u32(u,0x4083a3f8)+n))
     def buf(addr,n):return bytes(u.mem_read(addr,n))
     def string(addr):return buf(addr,32).split(b'\0')[0]
@@ -81,20 +150,34 @@ def scenario(app,case):
         def ret(n=0):
             cpu.reg_write(A.UC_ARM_REG_R0,n&0xffffffff)
             cpu.reg_write(A.UC_ARM_REG_PC,cpu.reg_read(A.UC_ARM_REG_LR))
-        if pc in (0x404091dc,0x40418c64,0x40418d38,0x4001c11c,0x40460684,0x40460748,0x404677dc,0x4030aa1c,0x40316f34,0x40467a08):ret()
+        if pc in (0x404091dc,0x40418c64,0x40418d38,0x4001c11c,0x404677dc,0x40467a08):ret()
+        elif pc in (0x40460704,0x40460748):raise AssertionError('unexpected lease server')
+        elif pc==0x40460684:check(late,'unexpected DHCP stop');radio.append('dhcp_off');ret()
         elif pc==0x40401f84:heap.append(a);ret(memory)
         elif pc==0x40401f50:check(not any(buf(a,heap[0])),'workspace not cleared');ret()
         elif pc==0x40414260:cpu.mem_write(a,buf(b,c));ret(a)
         elif pc==0x404145a4:cpu.mem_write(a,bytes([b])*c);ret(a)
         elif pc==0x40419010:tick(a//10);ret()
         elif pc==0x40476108:check(string(a)==b'wlan0','nic');ret(memory+0x2000)
-        elif pc==0x4030ab38:cpu.mem_write(0x40812748,word(case=='sta_busy'));ret()
+        elif pc==0x4030ab38:
+            check(radio==['dhcp_off'],'stop order');radio.append('sta_off')
+            cpu.mem_write(0x40812748,word(case=='sta_busy'));ret()
         elif pc==0x40396ccc:
             pm.append(a);cpu.mem_write(0x40812b24,word(a));ret()
         elif pc==0x4002ba80:
             check(not u32(u,0x40812b24),'AP entered with PM enabled')
-            check(a==7 and not u32(u,0x40812748) and string(u32(u,b+4))==b'HS03-Setup' and string(u32(u,b+16))==b'wpa2' and string(u32(u,b+24))==b'12345678','AP args')
+            check(a==5 and not u32(u,0x40812748) and [string(u32(u,b+i*4)) for i in range(a)]==[b'6',b'HS03-Setup',b'0',b'',b'none'],'AP args')
+            check(radio==(['dhcp_off','sta_off'] if late else []),'STA to AP')
+            radio.append('ap')
             cpu.mem_write(0x40812758,word(case!='ap_fail'));ret()
+        elif pc==0x40316f34:
+            radio.append('ap_off');cpu.mem_write(0x40812758,word(case=='ap_busy'));ret()
+        elif pc==0x4030aa1c:
+            check(radio[-1]=='ap_off' and not u32(u,0x40812758) and (string(a),string(b),c)==(b'wlan0',b'hisi',0),'restart STA')
+            check(u32(u,0x408241cc)==0x408241cc,'completion init');radio.append('sta');ret()
+        elif pc==0x403eba6c:check(a==4000,'timeout');ret(400)
+        elif pc==0x4041c40c:
+            check((a,b)==(0x408241cc,400) and radio[-1]=='sta','wait for STA');radio.append('wait');ret(case!='sta_timeout')
         elif pc==0x40468b60:
             check((a,b,c)==(2,1,0),'socket')
             opened.append([256,259,260][len(opened)]);ret(opened[-1])
@@ -115,6 +198,7 @@ def scenario(app,case):
         elif pc==0x40468450:
             size=min(c,83);tx[a]+=buf(b,size);ret(size)
         elif pc==0x4002aefc:
+            check(radio[-1]=='wait' and buf(0x407d2d1c,1)==b'\x01' and case!='sta_timeout','station ready')
             check((string(a),string(b))==(ssid.encode(),password.encode()),'form decoding');joined.append(True)
             cpu.mem_write(0x407d2d44,bytes([case!='dhcp_fail']));ret()
         elif pc==0x4001e4b8:ret(0x407d28b0)
@@ -127,11 +211,13 @@ def scenario(app,case):
             if case=='readback' and pc==0x4001c064:cpu.mem_write(b,bytes(4))
     u.hook_add(UC_HOOK_CODE,hook)
     u.emu_start(0x40020990,HALT,count=500000)
-    check(u.reg_read(A.UC_ARM_REG_PC)==HALT and result==[int(case=='ok')],f'{case} result {result}')
+    success=case in ('ok','late_ok')
+    check(u.reg_read(A.UC_ARM_REG_PC)==HALT and result==[int(success)],f'{case} result {result}')
     check(pm==([0,1] if enabled and case!='sta_busy' else []),'PM restore '+case)
     if case not in ('sta_busy','ap_fail','no_phone'):
         check(gzip.decompress(tx[257].split(b'\r\n\r\n')[1])==(HERE/'index.html').read_bytes(),'web page')
-    if case=='ok':
+    if case=='no_phone':check(radio==['ap','ap_off'] and 12000<=((u32(u,0x4083a3f8)-0xfffffff0)&0xffffffff)<12500,'setup timeout')
+    if success:
         check(tx[258].startswith(b'HTTP/1.1 202') and len(joined)==1,'HTTP')
         check([int.from_bytes(tx[fd][p+8:p+12],'little') for fd in (259,260) for p in (0,128)]==[400,402,1,3],'sequence')
         saved=slots[FILE];check(saved[8:12]==IPv4Address(host).packed and saved[12:16]==word(2) and saved[16:48].rstrip(b'\0')==ssid.encode() and saved[48:80].rstrip(b'\0')==password.encode() and saved[80:]==word(1),'config')
@@ -141,19 +227,20 @@ def scenario(app,case):
 
 def verify(image):
     app=decode(image)
-    cases=['ok','no_phone','origin','bad_length','short_body','bad_ip','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail']
+    cases=['ok','late_ok','no_phone','origin','bad_length','short_body','bad_ip','dhcp_fail','agent_reject','bad_crc','offline','readback','sta_busy','ap_fail','ap_busy','sta_timeout']
     profile=ap_profile(app)
-    check(profile==[2,2,16,16],'WPA2 PSK unicast/group CCMP')
-    for event,error in ((0,0),(0,1),(1,0)):ap_callback(app,event,error)
+    check(profile==[0,4,1,1],'open BSS, no WPA or ciphers')
+    callbacks=['up','down','no_nic','up_fail','home']
+    for case in callbacks:radio_callback(app,case)
     config=scenario(app,'ok')
     for case in cases[1:]:scenario(app,case)
+    boots=['normal','button','pending','both','during_sta','late','wake']
     for paired in (False,True):
-        for cmd,value,ready in ((19,0,True),(18,1,False),(18,0,False)):
-            pair_flow(app,cmd,value,ready,paired)
+        for case in boots:boot_flow(app,case,paired)
     loaded=app.ljust(0x824040,b'\0')+config
     for start,ref,port,role in PATHS:
         if port:
             for data,ip in ((app,STOCK),(loaded,'192.168.118.150')):
                 endpoint(data,start,ref,port,role,ip)
-    return dict(content_sha256=sha(app),worker_cases=cases,ap_profile=profile,ap_callbacks=3,boot_cases=6,network_paths=16,
+    return dict(content_sha256=sha(app),worker_cases=cases,ap_profile=profile,radio_callbacks=callbacks,boot_cases=boots,paired_states=2,network_paths=16,
                 limits='Emulated only. OS, sockets, radio, STA, serial, storage and MCU are modeled.')
