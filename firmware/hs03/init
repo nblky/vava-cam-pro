@@ -1,0 +1,40 @@
+#!/bin/sh
+export PATH=/bin
+set -o pipefail
+stop() { echo "HS03-UPDATE error=$1"; while :; do sleep 60; done; }
+mount -t devtmpfs devtmpfs /dev || exit 1
+mount -t proc proc /proc || exit 1
+mount -t sysfs sysfs /sys || exit 1
+exec 0<>/dev/ttyGS0 1>&0 2>/dev/console
+stty raw -echo clocal min 1 time 0 || stop tty
+sleep 2
+echo 'HS03-UPDATE phase=ram'
+[ "$(cat /sys/class/mtd/mtd0/name)" = hs03-root ] || stop mtd
+[ "$(cat /sys/class/mtd/mtd0/size)" = 4718592 ] || stop layout
+sha256sum -c /payload.sha256 >/dev/null || stop payload
+mapped() {
+    sum=$(sha256sum /dev/mtd0) || stop mtd_read
+    [ "${sum%% *}" = "$1" ] || stop mapped_mismatch
+}
+mapped '@MAP_BEFORE@'
+echo 'HS03-UPDATE mapped_root=verified'
+insmod /hs03_update.ko || stop module
+[ -c /dev/hs03-update ] || stop device
+echo 'HS03-UPDATE phase=ram_verified jedec=c22017 sr1=40'
+audit() {
+    for pass in 1 2; do
+        sum=$(sha256sum /dev/hs03-update) || stop readback
+        echo "HS03-UPDATE $1=$pass sha256=${sum%% *}"
+        [ "${sum%% *}" = "$2" ] || stop flash_mismatch
+    done
+}
+audit before '@BEFORE@'
+echo 'HS03-UPDATE ready=@AFTER@'
+read -r -t 60 decision || stop timeout
+[ "$decision" = 'INSTALL @AFTER@' ] || stop cancelled
+echo 'HS03-UPDATE phase=writing'
+/install || stop program
+audit after '@AFTER@'
+mapped '@MAP_AFTER@'
+echo 'HS03-UPDATE complete=@AFTER@'
+while :; do sleep 60; done

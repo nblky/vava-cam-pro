@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>HS03 相机配网</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f6f5;color:#16302e;font:16px/1.55 system-ui,sans-serif}main{width:min(100%,460px);margin:auto;padding:clamp(20px,6vh,64px) 22px 26px}header{display:flex;align-items:center;gap:10px;color:#126552;font-weight:650;letter-spacing:1px}svg{width:38px}h1{font-size:27px;line-height:1.3;margin:24px 0 8px}p,small{display:block;color:#49635f;font-size:14px;margin:5px 0}label{display:block;margin:18px 0 6px;font-size:15px;font-weight:600}input,button{width:100%;font:inherit;padding:12px 14px;border:1px solid #a9bfba;border-radius:10px;color:inherit}input:focus{outline:3px solid #9ae0cc;outline-offset:1px}button{background:#096651;border:none;color:white;cursor:pointer;font-weight:650;margin:20px 0 6px}button:disabled{background:#728683;cursor:default}aside{background:#e1eee9;padding:10px 13px;border-radius:8px;color:#225a4d;font-size:14px;margin-top:18px}#error{color:#982e19}section{position:relative}#toggle{position:absolute;right:5px;top:4px;color:#096651;background:white;margin:0;padding:8px;width:auto;font-size:15px}#key{padding-right:65px}
+</style>
+<main>
+<header><svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><rect x="5" y="3" width="30" height="28" rx="10"/><circle cx="20" cy="17" r="7"/><path d="M20 31v5m-10 1h20"/><circle cx="29" cy="9" r="1"/></svg>HS03</header>
+<h1>相机连接家庭 Wi-Fi</h1>
+<p>请使用 2.4 GHz 的 WPA2 个人网络。</p>
+<aside id="preview" hidden>本地预览 · 请勿输入真实密码。本页不会提交设置。</aside>
+<form method="post" action="/join" accept-charset="UTF-8" autocomplete="off">
+<label for="ssid">Wi-Fi 名称</label>
+<input id="ssid" name="ssid" maxlength="31" required placeholder="输入完整名称，区分大小写" autocapitalize="none" spellcheck="false">
+<label for="key">Wi-Fi 密码</label>
+<section><input id="key" type="password" name="key" maxlength="31" minlength="8" required autocomplete="new-password" placeholder="8 至 31 位英文字母、数字或符号"><button id="toggle" type="button" aria-controls="key">显示</button></section>
+<label for="agent">软件基站 IP</label>
+<input id="agent" name="agent" inputmode="decimal" required maxlength="15" placeholder="例如 192.168.1.20" spellcheck="false">
+<small>填写运行 VAVA Agent 的 NAS 或电脑的局域网 IPv4 地址。</small>
+<p id="error" role="alert"></p>
+<button type="submit" id="submit" disabled>连接并验证</button>
+<p>提交后相机会关闭热点。请将手机切回家庭 Wi-Fi，在软件基站查看结果。联网或基站验证失败时保留原设置。</p>
+</form>
+</main>
+<script>
+const get=id=>document.getElementById(id),key=get('key'),button=get('submit'),form=document.forms[0];
+const live=location.protocol==='http:'&&location.host==='192.168.43.1';
+get('preview').hidden=live;button.disabled=!live;
+get('toggle').onclick=()=>{key.type=key.type==='password'?'text':'password';get('toggle').textContent=key.type==='password'?'显示':'隐藏'};
+form.onsubmit=e=>{
+ const bytes=new TextEncoder().encode(get('ssid').value).length, ip=get('agent').value.split('.');let err='';
+ if(!live)err='预览模式无法提交。';
+ else if(bytes<1||bytes>31)err='Wi-Fi 名称需占 1 至 31 字节，一个常用汉字占 3 字节。';
+ else if(!/^[ -~]{8,31}$/.test(key.value))err='密码需为 8 至 31 位可打印的 ASCII 字符。';
+ else if(ip.length!==4||ip.some(x=>! /^(0|[1-9][0-9]{0,2})$/.test(x)||Number(x)>255)||!(+ip[0]===10||(+ip[0]===172&&+ip[1]>=16&&+ip[1]<32)||(+ip[0]===192&&+ip[1]===168)))err='请输入有效的局域网 IPv4 地址。';
+ get('error').textContent=err;if(err)e.preventDefault();else button.disabled=true;
+};
+</script>
+</html>
