@@ -1,12 +1,15 @@
 """Device-specific HS03 image preparation. Never import or distribute private flash contents."""
-import hashlib
 import os
 from pathlib import Path
 import struct
 import zlib
+from app_only import APP, END, BLOCK, SIZE, check, sha, reads
 
 HERE = Path(__file__).resolve().parent
-PROJECT = Path(os.environ.get('HS03_PROJECT','/Volumes/workspace/VAVA项目'))
+# Source checkout: <project>/<repo>/firmware/hs03. Installed kit: <project>/HS03原厂线刷/src.
+_default_root = HERE.parents[2] if HERE.parent.name == 'firmware' else HERE.parents[1]
+PROJECT = Path(os.environ.get('HS03_PROJECT') or _default_root).expanduser().resolve()
+KIT = PROJECT / 'HS03原厂线刷'
 IPC = PROJECT / 'openipc-vava'
 PRIVATE = IPC / 'private-backups'
 SOURCE = PRIVATE / '20261217-191938-backup-59773'
@@ -20,24 +23,8 @@ APP_VERSIONS = {
     'a5587b3ae2cfb59911830ef40967a13f88fd7d9a2f9732be8f617b1edf9da747':'L4',
     '6aa328ce6809f35413422ce6eb4e8703b59147c0e6f672001bb12d183b24d4d7':'L5',
 }
-BLOCK, SIZE, APP, END = 65536, 0x800000, 0x80000, 0x480000
 PAIR = 0x520000
 RES, LIMIT = 0x600000, 0x7d0000
-
-
-def check(condition, why):
-    if not condition:
-        raise ValueError(why)
-
-
-def sha(data):
-    return hashlib.sha256(data).hexdigest()
-
-
-def reads(directory):
-    a,b = [(directory/f'hs03-nor-{i}.bin').read_bytes() for i in (1,2)]
-    check(len(a)==SIZE and a==b, 'SPI 两份回读不一致')
-    return a
 
 
 def decode(data):
@@ -80,7 +67,8 @@ def identify(data, original):
     return APP_VERSIONS.get(sha(data[APP:0x500000]),'modified-or-incomplete')
 
 
-def build_plan(snapshot, mode, candidate=None):
+def legacy_plan(snapshot, mode, candidate=None):
+    """Original unit only. Separate from the stock-layout application installer."""
     original = factory()
     source = identify(snapshot,original)
     check(mode in ('stock','custom'), '未知线刷目标')

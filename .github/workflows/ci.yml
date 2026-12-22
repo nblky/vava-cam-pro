@@ -30,6 +30,10 @@ jobs:
           python -m pip install -r requirements-dev.txt
       - name: Check repository
         run: python tools/check_repository.py --history
+      - name: Test HS03 USB handling with simulated devices
+        run: |
+          python -B firmware/hs03/test_portable_usb.py
+          python -B firmware/hs03/test_cross_boot.py
       - name: Configure
         env:
           CC: clang

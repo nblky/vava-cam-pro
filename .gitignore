@@ -49,3 +49,15 @@ __pycache__/
 *.webm
 *.ipk
 *.apk
+
+# HS03 lab inputs, backups and generated flash kits
+private-backups/
+reports/
+.hs03-cross/
+HS03原厂线刷/
+HS03-USB*/
+HS03-USB-*.zip*
+*.ram
+*.wire
+*.host
+*.log

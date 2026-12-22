@@ -13,7 +13,7 @@ from build_integrated_image import make_cpio
 from verify_rootfs import parse_cpio
 
 
-def ram():
+def ram(*, single=False, clear_pairing=False):
     r19=Path('/input/reports/spi-r19-installed')
     z=Path('/spi/kernel/arch/arm/boot/zImage').read_bytes()
     assert sha(z)=='ffbfb12c4e34f67a163cd106fa6ac01d5528adf3980eaf1c431f48eda19677ab'
@@ -27,7 +27,12 @@ def ram():
     shutil.copyfile('/spi/kernel/drivers/mfd/hs03_fmc.h',module/'hs03_fmc.h')
     (module/'Makefile').write_text('obj-m += hs03_update.o\n')
     subprocess.run(['make','-s','-C','/spi/kernel','M='+str(module),'ARCH=arm','CROSS_COMPILE='+PREFIX,'modules'],check=True)
-    run(PREFIX+'gcc','-static','-Os','-s','-Wall','-Wextra','-Werror','-I',module,'/src/program.c','-o','install')
+    program='/src/one_program.c' if single else '/src/program.c'
+    flags=[]
+    if single:
+        assert f'#define CLEAR_PAIRING {int(clear_pairing)}' in (module/'plan.h').read_text().splitlines()
+        flags.append(f'-DCLEAR_PAIRING={int(clear_pairing)}')
+    run(PREFIX+'gcc','-static','-Os','-s','-Wall','-Wextra','-Werror','-I',module,*flags,program,'-o','install')
     tree=parse_cpio(gzip.decompress((r19/'heartbeat.cpio.gz').read_bytes()))
     payload={'blocks':(out/'blocks').read_bytes(),'install':Path('install').read_bytes(),'hs03_update.ko':(module/'hs03_update.ko').read_bytes()}
     payload['payload.sha256']=''.join(sha(v)+'  /'+k+'\n' for k,v in payload.items()).encode()
@@ -60,6 +65,8 @@ def ram():
 if __name__=='__main__':
     os.chdir('/tmp')
     if sys.argv[1]=='ram': ram()
+    elif sys.argv[1]=='single': ram(single=True)
+    elif sys.argv[1]=='single-clear': ram(single=True,clear_pairing=True)
     elif sys.argv[1]=='app':
         subprocess.run(['/bin/bash','/src/link.sh',PREFIX],check=True)
     else: raise ValueError('stage')

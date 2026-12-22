@@ -1,4 +1,10 @@
-# VAVA Home
+# VAVA Home · HS03 线刷工具
+
+`dev-hs03-liteos` 维护 **VA-HS03 原厂 8 MiB 布局**的主程序线刷工具和 L5 配网页源码。请先读 [线刷说明、清配对范围与离线验证](firmware/hs03/README.md)。发行版支持恢复 1.4.0.54 或安装 L5；双击刷写入口会清除 Wi-Fi 和基站绑定。Git 中没有设备备份、固件镜像或预编译发行包。
+
+配套的 Mac 本地服务、管理网页与 Home Assistant 代码请看同仓库的 `dev-ha` 分支（`docs/LOCAL_SERVER.md`）。下方为此分支继承的原始分机版说明。
+
+## 原始分机版
 
 VAVA原厂停服，靠AI重新部署自己的服务。可舍弃原厂基站接入Openwrt无线路由器。
 

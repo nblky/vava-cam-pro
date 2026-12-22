@@ -119,12 +119,15 @@ def boot_flow(app,case,paired):
     check(u.reg_read(A.UC_ARM_REG_SP)==0x40f00000,'boot stack')
 
 
+TEST_AGENT = '192.168.100.150'
+
+
 def scenario(app,case,*,browser_request=None,replies=None):
     u=arm(app)
     u.reg_write(A.UC_ARM_REG_FPEXC,0x40000000)
     u.reg_write(A.UC_ARM_REG_C1_C0_2,0xf00000)
     memory=0x40c10000
-    ssid='测试+cam'; password='A+B&=0123'; host='192.168.118.150'
+    ssid='测试+cam'; password='A+B&=0123'; host=TEST_AGENT
     previous=bytes(76)+word(1)+word(1)
     old=word(zlib.crc32(previous[4:]))+previous[4:]
     u.mem_write(0x40824040,old)
@@ -137,7 +140,7 @@ def scenario(app,case,*,browser_request=None,replies=None):
     pm=[]; enabled=not early
     u.mem_write(0x40812b24,word(enabled))
     calls=[]; slots={FILE:old}; config=setup_config(u,slots,calls)
-    body=b'ssid=%E6%B5%8B%E8%AF%95%2Bcam&key=A%2BB%26%3D0123&agent=192.168.118.150'
+    body=b'ssid=%E6%B5%8B%E8%AF%95%2Bcam&key=A%2BB%26%3D0123&agent='+host.encode('ascii')
     get=b'GET / HTTP/1.1\r\nHost: 192.168.43.1\r\n\r\n'
     post=b'POST /join HTTP/1.1\r\nHost: 192.168.43.1\r\nOrigin: http://192.168.43.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: '+str(len(body)).encode()+b'\r\n\r\n'+body
     if browser_request is not None:post=browser_request
@@ -150,7 +153,7 @@ def scenario(app,case,*,browser_request=None,replies=None):
     if case=='origin':post=post.replace(b'http://192.168.43.1',b'http://example.invalid')
     if case=='bad_length':post=post.replace(b'Content-Length: ',b'Content-Length: 1000')
     if case=='short_body':post=post[:-4]
-    if case=='bad_ip':post=post.replace(b'192.168.118.150',b'203.000.113.150')
+    if case=='bad_ip':post=post.replace(host.encode('ascii'),b'203.000.113.150')
     rx={257:get,258:post,259:frame(401,2),260:frame(2,0)}
     if case=='agent_reject':rx[260]=frame(2,0)[:12]+word(1)+bytes(112)
     if case=='bad_crc':rx[259]=rx[259][:-1]+b'\x01'
@@ -268,7 +271,7 @@ def verify(image):
     loaded=app.ljust(0x824040,b'\0')+config
     for start,ref,port,role in PATHS:
         if port:
-            for data,ip in ((app,STOCK),(loaded,'192.168.118.150')):
+            for data,ip in ((app,STOCK),(loaded,TEST_AGENT)):
                 endpoint(data,start,ref,port,role,ip)
     return dict(content_sha256=sha(app),worker_cases=cases,ap_profile=profile,radio_callbacks=callbacks,boot_cases=boots,paired_states=2,network_paths=16,
                 limits='Emulated only. OS, sockets, radio, STA, serial, storage and MCU are modeled.')
