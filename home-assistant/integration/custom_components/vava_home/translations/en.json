@@ -1,0 +1,149 @@
+{
+  "title": "VAVA Home",
+  "config": {
+    "step": {
+      "user": {
+        "title": "VAVA Home",
+        "description": "Create a credential in VAVA Home → External integrations. Grant live media and camera settings separately. Use http://local-vava-home:8081 for the HA OS app, or the HTTPS URL of an external Server. Dashboard stills never wake cameras.",
+        "data": {
+          "url": "Server URL",
+          "token": "Integration token"
+        }
+      },
+      "reconfigure": {
+        "title": "VAVA Home",
+        "description": "Create a credential in VAVA Home → External integrations. Grant live media and camera settings separately. Use http://local-vava-home:8081 for the HA OS app, or the HTTPS URL of an external Server. Dashboard stills never wake cameras.",
+        "data": {
+          "url": "Server URL",
+          "token": "Integration token"
+        }
+      },
+      "reauth_confirm": {
+        "title": "VAVA Home",
+        "description": "Create a credential in VAVA Home → External integrations. Grant live media and camera settings separately. Use http://local-vava-home:8081 for the HA OS app, or the HTTPS URL of an external Server. Dashboard stills never wake cameras.",
+        "data": {
+          "url": "Server URL",
+          "token": "Integration token"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "The token is invalid, revoked or unauthorized.",
+      "cannot_connect": "Cannot connect, or the Server does not support this API.",
+      "wrong_server": "This is a different Server. Add a new integration instead."
+    },
+    "abort": {
+      "already_configured": "This Server is already configured.",
+      "reauth_successful": "Authentication updated.",
+      "reconfigure_successful": "Connection updated."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": {
+        "name": "Battery"
+      },
+      "reported_state": {
+        "name": "Reported state"
+      },
+      "last_report": {
+        "name": "Last battery report"
+      },
+      "storage_used": {
+        "name": "Event clip storage used"
+      },
+      "clip_count": {
+        "name": "Event clip count"
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "name": "Connected"
+      },
+      "charging": {
+        "name": "Charging"
+      },
+      "storage_problem": {
+        "name": "Station storage problem"
+      },
+      "event_gap": {
+        "name": "Event journal gap"
+      }
+    },
+    "event": {
+      "detection": {
+        "name": "Detection",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "movement": "Movement detected",
+              "human": "Human detected",
+              "unclassified": "Unclassified detection"
+            }
+          }
+        }
+      }
+    },
+    "camera": {
+      "live": {
+        "name": "Live view"
+      }
+    },
+    "select": {
+      "mode": {
+        "name": "Working mode",
+        "state": {
+          "battery": "Battery saving",
+          "monitor": "Best monitoring",
+          "custom": "Customization"
+        }
+      },
+      "sensitivity": {
+        "name": "Sensitivity",
+        "state": {
+          "high": "High",
+          "middle": "Middle",
+          "low": "Low"
+        }
+      },
+      "mirror": {
+        "name": "Image orientation",
+        "state": {
+          "normal": "Normal",
+          "horizontal": "Horizontal mirror",
+          "vertical": "Vertical flip",
+          "both": "Mirror and flip"
+        }
+      },
+      "ir": {
+        "name": "Infrared wire policy",
+        "state": {
+          "policy_0": "Wire policy 0",
+          "policy_1": "Wire policy 1"
+        }
+      },
+      "antiflicker": {
+        "name": "Anti-flicker"
+      }
+    },
+    "switch": {
+      "playback_audio": {
+        "name": "Speaker playback"
+      },
+      "detection_box": {
+        "name": "Detection box"
+      }
+    },
+    "number": {
+      "volume": {
+        "name": "Speaker volume"
+      },
+      "clip_length": {
+        "name": "Clip length"
+      },
+      "retrigger_interval": {
+        "name": "Retrigger interval"
+      }
+    }
+  }
+}

@@ -38,4 +38,7 @@ int event_store_put(struct task_store *, const char *device, const uint8_t paylo
 int event_store_history(struct task_store *, const char *device, uint64_t before, struct stored_event *, unsigned capacity);
 int event_store_filtered(struct task_store *,const char *device,uint64_t before,const char *category,const char *serial,struct stored_event *,unsigned capacity);
 bool event_store_stats(struct task_store *, uint64_t *retained, uint64_t *pruned, uint64_t *streams);
+/* Ascending cursor feed. Bounds survive pruning; callers must resync on a lost cursor. */
+bool event_store_bounds(struct task_store *,const char *device,uint64_t *tip,uint64_t *pruned);
+int event_store_after(struct task_store *,const char *device,uint64_t after,struct stored_event *,unsigned capacity);
 #endif

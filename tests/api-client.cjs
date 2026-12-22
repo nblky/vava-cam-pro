@@ -31,3 +31,12 @@ test('API client exposes stable backend errors including HTTP status',async()=>{
  const client=createClient({token:'test-token-12345678901234567890123',fetchImpl:async()=>new Response('{"ok":false,"error":"configuration_conflict"}',{status:422})});
  await assert.rejects(client.command('status',[]),e=>e.code==='configuration_conflict'&&e.status===422);
 });
+
+test('SHA-256 on LAN HTTP matches trusted digests at padding boundaries and for large downloads',async()=>{
+ const {sha256Bytes}=require('../vava-server/web/api-client.js'),crypto=require('node:crypto');
+ for(const n of [0,1,3,55,56,63,64,65,127,128,129,1048649]){
+  const input=crypto.randomBytes(n),expected=crypto.createHash('sha256').update(input).digest('hex');
+  const actual=await sha256Bytes(input,{cryptoImpl:{}});assert.equal(Buffer.from(actual).toString('hex'),expected,'bytes='+n);
+  assert.equal(Buffer.from(await sha256Bytes(input)).toString('hex'),expected);
+ }
+});

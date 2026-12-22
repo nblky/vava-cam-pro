@@ -24,7 +24,8 @@ bool mvm_client_control_version(struct mvm_client *c,const uint8_t *p,size_t n,b
     for(unsigned i=0;i<4;++i){const uint8_t *s=p+i*48;leases[i].id=mvm_u64(s);memcpy(leases[i].serial,s+8,32);leases[i].talk=s[40];
         if(s[40]>1||!memchr(s+8,0,32))return false;
         leases[i].framing=s[41];if(s[41]&&(!v2||s[41]!=MVM_FRAMING_VERSION))return false;
-        for(unsigned k=42;k<48;++k)if(s[k])return false;
+        if(s[42]>1||(s[42]&&(!v2||s[41]!=2)))return false;leases[i].source1080=s[42]!=0;
+        for(unsigned k=43;k<48;++k)if(s[k])return false;
         if(leases[i].id&&(!myvava_id_valid(leases[i].serial)||strlen(leases[i].serial)>31))return false;
     }
     if(n>MVM_CONTROL){const uint8_t *s=p+MVM_CONTROL;if(n<MVM_CONTROL+16)return false;talk.lease=mvm_u64(s);talk.sequence=(uint32_t)s[8]<<24|(uint32_t)s[9]<<16|(uint32_t)s[10]<<8|s[11];talk.slot=s[12];talk.length=(size_t)s[14]*256+s[15];

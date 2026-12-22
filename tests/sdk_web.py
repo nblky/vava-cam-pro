@@ -118,6 +118,33 @@ class WebTests(SDKTests):
         self.assertEqual(self.web('/api/v1/session',token=token)[0],401)
         self.login(password='Changed-Private-Password')
 
+    def test_password_change_checks_old_password_and_revokes_only_own_sessions(self):
+        admin=self.login();second=self.login();self.user(admin,'reader','viewer')
+        reader=self.login('reader','Synthetic-User-Password')
+        time.sleep(.52)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':'wrong-password','new_password':'Changed-Private-Password'},admin)[0],401)
+        for token in (admin,second,reader):
+            self.assertEqual(self.web('/api/v1/session',token=token)[0],200)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':self.password,'new_password':'short'},admin)[0],400)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':self.password,'new_password':'Changed-Private-Password','username':'reader'},admin)[0],400)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':self.password,'new_password':'Changed-Private-Password'},headers={'Origin':'https://untrusted.test'},token=admin)[0],403)
+        time.sleep(.52)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':self.password,'new_password':'Changed-Private-Password'},admin)[0],200)
+        for token in (admin,second):
+            self.assertEqual(self.web('/api/v1/session',token=token)[0],401)
+        self.assertEqual(self.web('/api/v1/session',token=reader)[0],200)
+        time.sleep(.52)
+        self.assertEqual(self.web('/api/v1/login',{'username':'admin','password':self.password})[0],401)
+        new_admin=self.login(password='Changed-Private-Password')
+        time.sleep(.52)
+        self.assertEqual(self.web('/api/v1/password',{'old_password':'Synthetic-User-Password','new_password':'Changed-Reader-Password'},reader)[0],200)
+        self.assertEqual(self.web('/api/v1/session',token=reader)[0],401)
+        self.assertEqual(self.web('/api/v1/session',token=new_admin)[0],200)
+        self.server.terminate();self.server.wait(8);self.server=self.start_server();self.online()
+        self.assertEqual(self.web('/api/v1/session',token=new_admin)[0],200)
+        self.login(password='Changed-Private-Password')
+        self.login('reader','Changed-Reader-Password')
+
     def test_web_tls_and_explicit_frontend_origin(self):
         self.server.terminate();self.server.wait(8)
         cert=self.root/'cert.pem';key=self.root/'cert.key'

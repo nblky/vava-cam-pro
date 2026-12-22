@@ -17,6 +17,14 @@ function setup(options={}) {
  };
  return {client:createClient({baseUrl:'https://server.example',token:'session-secret',fetchImpl,storage:memory}),calls,store,setState:v=>state=v,setFailure:v=>fail=v,...options};
 }
+test('local server badges follow advertised transport and do not depend on station names',async()=>{
+ let directory={devices:[{id:'BASE_A',transport:'local'},{id:'local',transport:'udp'}]};
+ const client=createClient({fetchImpl:async url=>({ok:true,json:async()=>url.endsWith('/devices')?{ok:true,...directory}:{ok:true,user:{role:3}}})});
+ await client.capabilities();assert.equal(client.local,true);
+ client.select('local');assert.equal(client.local,false);
+ directory={transport:'local',devices:[{id:'local'}]};await client.devices();assert.equal(client.local,true);
+ directory={devices:[{id:'local'}]};await client.devices();assert.equal(client.local,false);
+});
 test('management bridge preserves SN/revision guards and waits for durable result',async()=>{
  const {client,calls}=setup();await client.capabilities();
  const r=await client.commandLineRaw('if-serial CAM1 if-revision 12 configure-many 0 mirror=1');assert.equal((await r.json()).station_saved,true);
@@ -24,6 +32,14 @@ test('management bridge preserves SN/revision guards and waits for durable resul
  assert.deepEqual(body.command,{command:'configure-many',args:['0','mirror=1'],camera_serial:'CAM1',expected_revision:12});
  assert.match(body.request_key,/^b{16}[a-f0-9]{16}$/);assert.equal(body.boot,'c'.repeat(32));assert.equal(client.getPending(),null);
  assert.ok(calls.every(c=>!c.url.includes('session-secret')&&c.request.credentials==='omit'&&c.request.redirect==='error'));
+});
+test('local forget uses only the serial-guarded command with a current boot',async()=>{
+ const {client,calls}=setup();await client.capabilities();
+ await assert.rejects(client.commandLineRaw('if-serial CAM1 forget 0',{expectedBoot:'stale'}),e=>e.code==='device_boot_changed');
+ await client.commandLineRaw('if-serial CAM1 forget 0',{stationId:client.stationId,expectedBoot:client.deviceBoot()});
+ const posts=calls.filter(c=>c.url.endsWith('/commands')).map(c=>JSON.parse(c.request.body));
+ assert.deepEqual(posts.map(b=>b.command),[{command:'forget',camera_serial:'CAM1',args:['0']}]);
+ assert.equal(posts[0].boot,'c'.repeat(32));assert.equal(client.getPending(),null);
 });
 test('unknown operation survives refresh and blocks a new mutation without replay',async()=>{
  const x=setup();await x.client.capabilities();x.setState('unknown');
@@ -220,9 +236,9 @@ test('TF cursors cannot silently cross a base reboot even if mount generation re
 const {createAdaptiveQuality,observedLiveQuality,switchLiveQuality}=require('../vava-server/web/management.js');
 test('automatic quality has warmup, hysteresis, bounds and rolling budget',()=>{
  let time=0;const p=createAdaptiveQuality({now:()=>time});const sample=(q,poor=false,extra={})=>p.observe({quality:q,buffered:poor?0:1,stalled:poor,...extra});
- assert.equal(sample(0,true),null);time=7999;assert.equal(sample(0,true),null);time=8000;assert.equal(sample(0,true),1);
- for(let i=0;i<20;i++)assert.equal(sample(1),null);time=16000;assert.equal(sample(1),0);
- time=24000;assert.equal(sample(0,true),null);assert.equal(sample(0,true),1);time=32000;
+ assert.equal(sample(0,true),null);time=3999;assert.equal(sample(0,true),null);time=4000;assert.equal(sample(0,true),1);
+ for(let i=0;i<20;i++)assert.equal(sample(1),null);time=8000;assert.equal(sample(1),0);
+ time=12000;assert.equal(sample(0,true),null);assert.equal(sample(0,true),1);time=16000;
  for(let i=0;i<20;i++)assert.equal(sample(1,true),null);assert.equal(p.changes,3);
 });
 test('automatic policy suspends for recording/paused playback and never sends auto enum',()=>{
@@ -393,6 +409,14 @@ test('event feed distinguishes raw camera detections from the archive enum',()=>
  assert.equal(eventLabel('camera_report_200',{result_raw:0,type_raw:5}),'未确认的检测报告');
 });
 
+test('camera power alerts keep historical low battery and offline events distinct from detections',()=>{
+ const {eventAlert,eventLabel}=require('../vava-server/web/management.js');
+ assert.equal(eventLabel('camera_offline'),'摄像头离线');assert.match(eventAlert('camera_offline'),/3 分钟.*控制与保活/);
+ assert.equal(eventAlert('camera_report_200'),'');assert.match(eventAlert('camera_low_battery'),/当时.*电池供电/);
+ for(const value of [0,1,15])assert.equal(eventLabel('camera_low_battery',{result_raw:value,type_raw:0}),`摄像头低电量 · 剩余 ${value}%`);
+ for(const event of [undefined,{result_raw:1,type_raw:1},{result_raw:255,type_raw:0},{result_raw:'7',type_raw:0}])
+   assert.equal(eventLabel('camera_low_battery',event),'摄像头低电量');
+});
 test('camera cover invalidation ignores telemetry and tracks archive identity and new clips',()=>{
  const {cameraPreviewStamp}=require('../vava-server/web/management.js');
  const client={baseUrl:'https://home.test',endpoint:()=>'/devices/BASE'},camera={slot:0,serial:'CAM',battery_raw:42,heartbeat_age_ms:10,state:'awake',recording:{id:'one'}},storage={generation:1,records:4,bytes:100,available:true};
@@ -414,4 +438,36 @@ test('codec initialization changes keep idle recording idle and save only an act
  f.recorder.start();fragments.slice(0,10).forEach(b=>f.recorder.push(b));f.recorder.push(init);fragments.slice(10,20).forEach(b=>f.recorder.push(b));await f.recorder.stop();
  assert.equal(f.saves.length,1);assert.match(f.errors[0],/编码已变化/);assert.equal(f.recorder.busy,false);await probeRecording(f.saves[0].blob);
  f.recorder.start();fragments.slice(0,10).forEach(b=>f.recorder.push(b));await f.recorder.stop();assert.equal(f.saves.length,2);await probeRecording(f.saves[1].blob);
+});
+
+const {createPlaybackRecovery,timelineIntervals}=require('../vava-server/web/management.js');
+test('shared playback recovery has a bounded budget and respects user intent',()=>{
+ const p=createPlaybackRecovery();assert.equal(p.next({stopped:true}),null);assert.equal(p.next({hidden:true}),null);assert.equal(p.next({error:{status:403}}),null);assert.equal(p.attempts,0);
+ assert.deepEqual([p.next(),p.next(),p.next(),p.next()],[1000,2000,4000,null]);p.healthy();assert.equal(p.next(),1000);
+});
+test('recording timeline clips ranges and keeps unknown clock events off the axis',()=>{
+ const a={id:'a',clock_valid:true,unix_seconds:100,duration_ms:10000,file_type:5};const data=timelineIntervals([a,{...a,id:'unknown',clock_valid:false},{...a,id:'outside',unix_seconds:300}],{from:105,to:120});
+ assert.equal(data.intervals.length,1);assert.equal(data.intervals[0].id,'a');assert.equal(data.intervals[0].left,0);assert.ok(Math.abs(data.intervals[0].width-100/3)<.01);
+ assert.throws(()=>timelineIntervals([],{from:5,to:5}),/范围无效/);
+});
+
+test('day summary ranges use local midnight through DST and reject normalized invalid dates',()=>{
+ const {dayRange}=require('../vava-server/web/management.js'),old=process.env.TZ;
+ try{process.env.TZ='America/New_York';let [a,b]=dayRange('2026-03-08');assert.equal(b-a,23*3600);[a,b]=dayRange('2026-11-01');assert.equal(b-a,25*3600);
+ assert.throws(()=>dayRange('2026-02-29'),/日期无效/);assert.throws(()=>dayRange('2026-13-01'),/日期无效/);assert.throws(()=>dayRange('invalid'),/日期/);
+ }finally{if(old===undefined)delete process.env.TZ;else process.env.TZ=old;}
+});
+
+test('viewing covers survive page reload within the same user tab and clear on logout',()=>{
+ const {createViewingFrameCache}=require('../vava-server/web/management.js'),items=new Map();
+ const storage={getItem:k=>items.get(k),setItem:(k,v)=>items.set(k,v),removeItem:k=>items.delete(k)};
+ const client={baseUrl:'/ingress/one',endpoint:()=>'/devices/A',user:{name:'alice'}},camera={serial:'CAM_A',slot:0},frame={url:'data:image/jpeg;base64,AAAA',at:Date.now()};
+ const cache=createViewingFrameCache({storage});assert.ok(cache.set(client,camera,frame));
+ const reload=createViewingFrameCache({storage});assert.deepEqual(reload.get(client,camera),frame);
+ assert.equal(reload.get({...client,user:{name:'bob'}},camera),undefined);
+ assert.equal(reload.get(client,{serial:'CAM_B',slot:0}),undefined);
+ assert.equal(reload.get({...client,endpoint:()=>'/devices/B'},camera),undefined);
+ reload.clear(client);assert.equal(createViewingFrameCache({storage}).get(client,camera),undefined);
+ const unavailable=createViewingFrameCache({storage:{getItem:()=>{throw Error('disabled')},setItem:()=>{throw Error('quota')},removeItem:()=>{}}});
+ assert.ok(unavailable.set(client,camera,frame));assert.deepEqual(unavailable.get(client,camera),frame);
 });

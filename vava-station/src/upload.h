@@ -4,6 +4,7 @@
 struct uploader;
 bool upload_storage_ready(struct uploader *);
 struct uploader *upload_start(const char *record_dir,const struct myvava_config *);
+struct uploader *upload_local(const char *archive);
 void upload_stop(struct uploader *);
 const uint8_t *upload_target(struct uploader *);
 const struct myvava_file_channel *upload_channel(struct uploader *);

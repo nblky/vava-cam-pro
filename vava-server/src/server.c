@@ -2,6 +2,12 @@
 #include "task_store.h"
 #include "file_store.h"
 #include "server_web.h"
+#if VAVA_EMBEDDED
+#include "local_station.h"
+#endif
+#if VAVA_LIVE_AV
+#include <libavutil/log.h>
+#endif
 #include "media_store.h"
 #include "sealed_file.h"
 #include "legacy_import.h"
@@ -29,6 +35,9 @@ struct device {
     unsigned retired_count;
     bool seen;
     uint64_t last_seen;
+    /* One bounded RAM snapshot per station; status only reads Agent memory. */
+    char status[MYVAVA_RESULT_MAX+1];
+    uint64_t status_at, status_next;
     coap_bin_const_t psk;
     coap_session_t *session;
 };
@@ -41,6 +50,7 @@ struct transport { coap_session_t *session; uint64_t active_at; };
 /* Borrowed pointers are removed synchronously by SERVER_SESSION_DEL. The
  * configured idle/handshake caps are below this fixed tracking capacity. */
 static struct transport transports[64];
+static bool local_mode;
 static struct device devices[DEVICE_LIMIT];
 static struct local_client locals[LOCAL_LIMIT];
 static unsigned device_count, history_limit=1024, event_limit=8192, request_window_ms=60000;
@@ -315,6 +325,7 @@ static void sync_request(coap_resource_t *resource, coap_session_t *session,
         if (d->retired_count==4) memmove(d->retired,d->retired+1,3*16);
         else ++d->retired_count;
         memcpy(d->retired[d->retired_count-1],d->boot,16);
+        d->status_at=d->status_next=0;d->status[0]=0;
     }
     if (d->session!=session) {
         if (d->session) {
@@ -349,6 +360,9 @@ static void sync_request(coap_resource_t *resource, coap_session_t *session,
             memcpy(t.result+m.offset,m.data,m.length); t.received+=(uint32_t)m.length;
             if (!task_save_result(journal,&t)) {
                 coap_pdu_set_code(response,COAP_RESPONSE_CODE_SERVICE_UNAVAILABLE); task_clear(&t); return;
+            }
+            if(t.received==t.result_size&&!strcmp(t.command,"status")) {
+                memcpy(d->status,t.result,t.result_size);d->status[t.result_size]=0;d->status_at=now;
             }
         }
         out.type=MYVAVA_ACK; out.id=m.id; out.total=t.result_size; out.offset=t.received;
@@ -410,6 +424,44 @@ static size_t local_command(char *line, char *out) {
     uint64_t now=myvava_millis();
     if (!update_prefix(now) || !task_expire(journal,epoch,now)) return error_json(out,"storage_unavailable");
     char epoch_text[33]; myvava_hex(epoch,16,epoch_text);
+    if(!strncmp(line,"integration-state ",18)) {
+        const char *name=line+18;unsigned index=0;while(index<device_count&&strcmp(devices[index].name,name))++index;
+        if(index==device_count)return error_json(out,"unknown_device");struct device *d=&devices[index];
+        bool online=d->seen&&now-d->last_seen<15000;uint64_t tip=0,pruned=0;
+        if(!event_store_bounds(journal,name,&tip,&pruned))return error_json(out,"storage_unavailable");
+#if VAVA_EMBEDDED
+        if (local_mode) {
+            if (online && now>=d->status_next && (!d->status_at || now-d->status_at>=1000)) {
+                local_refresh();
+                d->status_next=now+1000;
+            }
+        } else
+#endif
+        if(online&&now>=d->status_next&&(!d->status_at||now-d->status_at>=30000)) {
+            struct task pending={0};int found=task_pending(journal,epoch,name,&pending);task_clear(&pending);
+            if(found<0)return error_json(out,"storage_unavailable");
+            if(!found){
+                struct task t={.state=QUEUED,.expires=now+15000};uint8_t random[8];char suffix[17];
+                if(!myvava_random(random,8))return error_json(out,"storage_unavailable");myvava_hex(random,8,suffix);
+                snprintf(t.key,sizeof(t.key),"%s%s",request_prefix,suffix);strcpy(t.command,"status");strcpy(t.device,name);memcpy(t.epoch,epoch,16);memcpy(t.boot,d->boot,16);
+                int added=task_insert(journal,&t,request_prefix,previous_prefix);if(added!=1)return error_json(out,"storage_unavailable");d->status_next=now+30000;
+            }
+        }
+        size_t n=(size_t)snprintf(out,LOCAL_OUTPUT,"{\"ok\":true,\"station\":\"%s\",\"online\":%s,\"cache_age_ms\":%lld,\"stale\":%s,\"cursor\":\"%016" PRIx64 "\",\"status_json\":",name,online?"true":"false",d->status_at?(long long)(now-d->status_at):-1,!online||!d->status_at||now-d->status_at>=90000?"true":"false",tip);
+        if(d->status_at)n+=json_string(out+n,d->status,strlen(d->status));else{memcpy(out+n,"null",4);n+=4;}
+        memcpy(out+n,"}\n",3);return n+2;
+    }
+    if(!strncmp(line,"integration-events ",19)) {
+        char name[64],cursor[17],tail;uint64_t after=0,tip=0,pruned=0;
+        if(sscanf(line+19,"%63s %16s %c",name,cursor,&tail)!=2||!myvava_id_valid(name)||!parse_task_id(cursor,&after))return error_json(out,"invalid_event_cursor");
+        if(!event_store_bounds(journal,name,&tip,&pruned))return error_json(out,"storage_unavailable");
+        bool gap=after<pruned||after>tip;struct stored_event entries[32];int count=gap?0:event_store_after(journal,name,after,entries,32);
+        if(count<0)return error_json(out,"storage_unavailable");
+        uint64_t next=gap?tip:count?entries[count-1].id:after;
+        size_t n=(size_t)snprintf(out,LOCAL_OUTPUT,"{\"ok\":true,\"cursor\":\"%016" PRIx64 "\",\"tip\":\"%016" PRIx64 "\",\"gap\":%s,\"more\":%s,\"events\":[",next,tip,gap?"true":"false",!gap&&next<tip?"true":"false");
+        for(int i=0;i<count;++i){struct stored_event *e=&entries[i];n+=(size_t)snprintf(out+n,LOCAL_OUTPUT-n,"%s{\"id\":\"%016" PRIx64 "\",\"received_at\":%" PRIu64 ",\"sequence_gap\":%" PRIu64 ",\"event\":",i?",":"",e->id,e->received_at,e->gap);size_t k=myvava_event_json(&e->event,out+n,LOCAL_OUTPUT-n);if(!k)return error_json(out,"invalid_event");n+=k;out[n++]='}';}
+        memcpy(out+n,"]}\n",4);return n+3;
+    }
     if (!strncmp(line,"files ",6)) {
         char device[MYVAVA_ID_MAX+1], tail; unsigned page;
         if (sscanf(line+6,"%63s %u %c",device,&page,&tail)!=2 || !myvava_id_valid(device) || page>4096)
@@ -420,12 +472,12 @@ static size_t local_command(char *line, char *out) {
     if (!strcmp(line,"devices")) {
         uint64_t count=0,pruned=0,event_count=0,event_pruned=0,streams=0;
         if (!task_stats(journal,&count,&pruned) || !event_store_stats(journal,&event_count,&event_pruned,&streams)) return error_json(out,"storage_unavailable");
-        size_t n=(size_t)snprintf(out,LOCAL_OUTPUT,"{\"ok\":true,\"protocol\":\"myvava-control/1\",\"ipc_version\":3,\"transport\":\"coap-dtls-psk\","
+        size_t n=(size_t)snprintf(out,LOCAL_OUTPUT,"{\"ok\":true,\"protocol\":\"myvava-control/1\",\"ipc_version\":3,\"transport\":\"%s\","
             "\"epoch\":\"%s\",\"request_prefix\":\"%s\",\"request_valid_for_ms\":%" PRIu64 ",\"channels\":[\"control\",\"events\",\"files\",\"media\"],\"file_storage\":%s,"
             "\"journal\":{\"durable\":true,\"retained\":%" PRIu64 ",\"limit\":%u,\"pruned\":%" PRIu64 "},"
             "\"event_journal\":{\"retained\":%" PRIu64 ",\"limit\":%u,\"pruned\":%" PRIu64 ","
             "\"origins\":%" PRIu64 ",\"origin_limit\":65536},\"devices\":[",
-            epoch_text,request_prefix,2*(uint64_t)request_window_ms-(now-prefix_since),file_storage?"true":"false",count,history_limit,pruned,event_count,event_limit,event_pruned,streams);
+            local_mode?"local":"coap-dtls-psk",epoch_text,request_prefix,2*(uint64_t)request_window_ms-(now-prefix_since),file_storage?"true":"false",count,history_limit,pruned,event_count,event_limit,event_pruned,streams);
         for (unsigned i=0;i<device_count;++i) {
             struct device *d=&devices[i]; char boot[33]; myvava_hex(d->boot,16,boot);
             n+=(size_t)snprintf(out+n,LOCAL_OUTPUT-n,"%s{\"id\":\"%s\",\"boot\":\"%s\",\"online\":%s,\"last_seen_ms\":%" PRIu64 "}",
@@ -528,6 +580,9 @@ static size_t local_command(char *line, char *out) {
     strcpy(t.device,d->name); strcpy(t.key,parts[3]); strcpy(t.command,p);
     int inserted=task_insert(journal,&t,request_prefix,previous_prefix);
     if (inserted!=1) return error_json(out,inserted<0?"storage_unavailable":"history_full_with_protected_requests");
+#if VAVA_EMBEDDED
+    if (local_mode) local_submitted();
+#endif
     return submission_json(out,&t,false);
 }
 static int transport_event(coap_session_t *session, const coap_event_t event) {
@@ -608,17 +663,41 @@ static void local_tick(int listener) {
     }
 }
 int main(int argc, char **argv) {
+#if VAVA_LIVE_AV
+    /* Keep codec errors, without per-frame scaler warnings in service logs. */
+    av_log_set_level(AV_LOG_ERROR);
+#endif
+#if VAVA_EMBEDDED
+    struct local_options local_opts={0};
+    bool camera_option=false;
+    if (argc==4 && !strcmp(argv[1],"--import-preview")) {
+        umask(0077);
+        if (local_import_preview(argv[2],argv[3])) return 0;
+        fprintf(stderr,"preview import failed; need a private preview run directory and a new destination\n");
+        return 1;
+    }
+    if(argc>1&&!strcmp(argv[1],"--nas-admin-worker"))return nas_admin_main(argc,argv);
+    if(argc>1&&!strcmp(argv[1],"--nas-copy-worker"))return nas_copy_main(argc,argv);
+#endif
     if(argc>1&&!strcmp(argv[1],"--import-original"))return legacy_import_main(argc,argv);
     if(argc==3&&(!strcmp(argv[1],"--storage-key-create")||!strcmp(argv[1],"--storage-key-rotate"))){char id[33];if(!seal_keys_generate(argv[2],!strcmp(argv[1],"--storage-key-rotate"),id)){fprintf(stderr,"storage key maintenance failed; existing keys retained\n");return 1;}printf("%s\n",id);return 0;}
     if(argc==3&&!strcmp(argv[1],"--keys-check")){struct device check[DEVICE_LIMIT]={0};unsigned count=0;bool ok=read_keys(argv[2],check,&count);memset(check,0,sizeof(check));if(ok)printf("valid registry: %u devices\n",count);return ok?0:1;}
 
     const char *bind_ip="127.0.0.1", *keys=NULL, *state=NULL; unsigned port=3731;
-    struct server_web_config web_cfg={.bind="127.0.0.1"};
+    struct server_web_config web_cfg={.bind="127.0.0.1",.live_transcode=1,.nvr_enabled=true};
     struct server_web *web=NULL;
     const char *file_dir=NULL,*file_keyring=NULL; unsigned file_limit=1024; uint64_t file_quota=1024ull*1024*1024;
+    bool udp_option=false;
     for (int i=1;i<argc;++i) {
+#if VAVA_EMBEDDED
+        if (!strcmp(argv[i],"--local")) {local_mode=true;continue;}
+#endif
         if (i+1>=argc) goto usage;
         const char *option=argv[i++], *value=argv[i];
+        if (!strcmp(option,"--bind") || !strcmp(option,"--port")) udp_option=true;
+#if VAVA_EMBEDDED
+        if (local_option(&local_opts,option,argv[i])) {camera_option=true;continue;}
+#endif
         if (!strcmp(option,"--bind")) bind_ip=value;
         else if (!strcmp(option,"--keys")) keys=value;
         else if (!strcmp(option,"--state-dir")) state=value;
@@ -628,9 +707,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(option,"--web-origin")) web_cfg.origin=value;
         else if (!strcmp(option,"--web-dir")) web_cfg.directory=value;
         else if (!strcmp(option,"--web-admin-password-file")) web_cfg.bootstrap=value;
+        else if (!strcmp(option,"--web-ingress-secret")) web_cfg.ingress_secret=value;
         else if (!strcmp(option,"--web-cert")) web_cfg.certificate=value;
         else if (!strcmp(option,"--web-key")) web_cfg.key=value;
         else if (!strcmp(option,"--media-ffmpeg")) web_cfg.ffmpeg=value;
+        else if (!strcmp(option,"--nvr-dir")) web_cfg.nvr_directory=value;
+        else if (!strcmp(option,"--live-transcode")) {if(strcmp(value,"0")&&strcmp(value,"1"))goto usage;web_cfg.live_transcode=value[0]=='1';}
+        else if (!strcmp(option,"--nvr-quota-mb")) {char *end=NULL;errno=0;unsigned long long n=strtoull(value,&end,10);if(errno||!*value||*end||n<128||n>1048576)goto usage;web_cfg.nvr_quota=n*1024*1024;}
         else if (!strcmp(option,"--web-port")) {
             char *end=NULL; unsigned long n=strtoul(value,&end,10);
             if (!*value || *end || !n || n>65535) goto usage; web_cfg.port=(unsigned)n;
@@ -653,13 +736,19 @@ int main(int argc, char **argv) {
             if (!*value || *end || !n || n>65535) goto usage; port=(unsigned)n;
         } else goto usage;
     }
-    if (!keys || !state || (file_keyring&&!file_dir)) goto usage;
+    if (!state || !*state || (local_mode?(keys!=NULL||udp_option):(!keys||(file_keyring&&!file_dir)))) goto usage;
+#if VAVA_EMBEDDED
+    /* The local server stores event clips in file_store. It must not create a
+     * second, continuous NVR tree or expose its cloud/NVR worker. */
+    if (local_mode) web_cfg.nvr_enabled=false;
+    if (camera_option && !local_mode) goto usage;
+#endif
     umask(0077);
     if (!process_signal_install(SIGPIPE,SIG_IGN) || !process_signal_install(SIGINT,stop_signal) ||
         !process_signal_install(SIGTERM,stop_signal) || !process_signal_install(SIGHUP,reload_signal)) {
         perror("sigaction"); return 1;
     }
-    if (!read_keys(keys,devices,&device_count) || !device_count || !myvava_random(epoch,16)) { fprintf(stderr,"invalid private key registry\n"); return 1; }
+    if ((!local_mode && !read_keys(keys,devices,&device_count)) || !myvava_random(epoch,16)) { fprintf(stderr,"invalid private key registry\n"); return 1; }
     struct stat st; char path[sizeof(((struct sockaddr_un *)0)->sun_path)], lockpath[1024];
     if ((mkdir(state,0700) && errno!=EEXIST) || lstat(state,&st) || !S_ISDIR(st.st_mode) ||
         st.st_uid!=geteuid() || (st.st_mode&0077) || snprintf(path,sizeof(path),"%s/server.sock",state)>=(int)sizeof(path) ||
@@ -667,6 +756,15 @@ int main(int argc, char **argv) {
     int lockfd=open(lockpath,O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);
     struct flock lock={.l_type=F_WRLCK,.l_whence=SEEK_SET};
     if (lockfd<0 || fcntl(lockfd,F_SETLK,&lock)) { fprintf(stderr,"server state already in use\n"); return 1; }
+#if VAVA_EMBEDDED
+    if (local_mode) {
+        if (!local_paths(&local_opts,state,&file_dir) || !myvava_random(devices[0].boot,16)) {
+            fprintf(stderr,"private camera directories unavailable; check paths and permissions\n");return 1;
+        }
+        device_count=1;
+        strcpy(devices[0].name,LOCAL_STATION_ID);
+    }
+#endif
     journal=task_store_open(state,history_limit);
     if (!journal) { fprintf(stderr,"private task database unavailable or incompatible; not reset\n"); close(lockfd); return 1; }
     media_storage=mvm_store_new();if(!media_storage)return 1;
@@ -679,8 +777,19 @@ int main(int argc, char **argv) {
     struct sockaddr_un address={.sun_family=AF_UNIX}; strcpy(address.sun_path,path);
     if (listener<0 || !nonblock(listener) || bind(listener,(struct sockaddr *)&address,sizeof(address)) || chmod(path,0600) || listen(listener,8)) return 1;
     for (unsigned i=0;i<LOCAL_LIMIT;++i) locals[i].fd=-1;
+    coap_context_t *context=NULL;
+#if VAVA_EMBEDDED
+    if (local_mode) {
+        if (!local_start(&local_opts,argv[0],file_dir,epoch,devices[0].boot,journal,media_storage,file_storage)) {
+            fprintf(stderr,"local camera startup failed; check camera state, storage and TCP listeners\n");return 1;
+        }
+        devices[0].seen=true;
+        devices[0].last_seen=myvava_millis();
+    } else
+#endif
+    {
     coap_startup(); coap_set_log_level(COAP_LOG_ERR); coap_dtls_set_log_level(COAP_LOG_ERR);
-    coap_context_t *context=coap_new_context(NULL);
+    context=coap_new_context(NULL);
     if (!context) return 1;
     coap_context_set_block_mode(context,COAP_BLOCK_USE_LIBCOAP);
     coap_register_event_handler(context,transport_event);
@@ -692,7 +801,9 @@ int main(int argc, char **argv) {
     psk.psk_info.hint=(coap_bin_const_t){9,(const uint8_t *)"myvava-v1"};
     /* The default key only enables PSK support. The callback never falls back
      * to it: every supplied identity must match its own provisioned key. */
-    psk.psk_info.key=devices[0].psk;
+    uint8_t unavailable_psk[32];
+    if(!myvava_random(unavailable_psk,sizeof(unavailable_psk)))return 1;
+    psk.psk_info.key=(coap_bin_const_t){sizeof(unavailable_psk),unavailable_psk};
     if (!coap_context_set_psk2(context,&psk)) return 1;
     coap_address_t local; coap_address_init(&local);
     local.addr.sin.sin_family=AF_INET; local.addr.sin.sin_port=htons((uint16_t)port);
@@ -709,24 +820,58 @@ int main(int argc, char **argv) {
     coap_register_handler(resource,COAP_REQUEST_POST,file_request); coap_add_resource(context,resource);
     resource=coap_resource_init(coap_make_str_const("myvava/v1/media"),0);
     coap_register_handler(resource,COAP_REQUEST_POST,media_request); coap_add_resource(context,resource);
+    }
     if (web_cfg.port) {
         file_store_enable_retention(file_storage);
-    web_cfg.state=state; web_cfg.socket=path; web_cfg.files=file_storage; web_cfg.media=media_storage; web=server_web_start(&web_cfg);
-        if (!web) { fprintf(stderr,"management Web startup failed; check private bootstrap, assets, bind and TLS configuration\n"); return 1; }
+        web_cfg.state=state; web_cfg.socket=path; web_cfg.files=file_storage; web_cfg.media=media_storage; web=server_web_start(&web_cfg);
+        if (!web) {
+            fprintf(stderr,"management Web startup failed; check private state/bootstrap, assets, bind and TLS configuration\n");
+#if VAVA_EMBEDDED
+            if (local_mode) local_stop();
+#endif
+            return 1;
+        }
     }
-    fprintf(stderr,"vava-server ready; UDP %s:%u; devices=%u; control and event channels\n",bind_ip,port,device_count);
-    while (!stopping) { if(reload_requested){reload_requested=0;reload_keys(keys);} if (coap_io_process(context,file_io_wait())<0) break; file_tick(); local_tick(listener); expire_sessions(); }
+    int result=0;
+    if (local_mode) fprintf(stderr,"vava-server ready; local camera service, no upstream transport\n");
+    else fprintf(stderr,"vava-server ready; UDP %s:%u; devices=%u; control and event channels\n",bind_ip,port,device_count);
+    while (!stopping) {
+#if VAVA_EMBEDDED
+        if (local_mode) {
+            struct device *d=&devices[0];
+            if (!local_process(&d->last_seen,d->status,&d->status_at,event_limit,listener)) { result=1;break; }
+            local_tick(listener);
+            continue;
+        }
+#endif
+        if(reload_requested){reload_requested=0;reload_keys(keys);}
+        if (coap_io_process(context,file_io_wait())<0) break;
+        file_tick(); local_tick(listener); expire_sessions();
+    }
     server_web_stop(web);
+#if VAVA_EMBEDDED
+    if (local_mode) local_stop();
+#endif
     mvm_store_free(media_storage);
     for (unsigned i=0;i<LOCAL_LIMIT;++i) if (locals[i].fd>=0) close_local(i);
     file_store_stop(file_storage);
     task_store_close(journal);
-    coap_free_context(context); coap_cleanup(); close(listener); unlink(path); close(lockfd);
-    memset(devices,0,sizeof(devices)); return 0;
+    if (context) {coap_free_context(context); coap_cleanup();}
+    close(listener); unlink(path); close(lockfd);
+    memset(devices,0,sizeof(devices)); return result;
 usage:
+#if VAVA_EMBEDDED
+    fprintf(stderr,"vava-server --import-preview OLD_PREVIEW_RUN NEW_CAMERA_DIR\n"
+                   "vava-server --local --state-dir DIR [--camera-bind IPv4] [--camera-state-dir DIR]\n"
+                   "  [--control-port 16154] [--media-port 18154] [--alive-port 20154] [--neighbor-file FILE]\n"
+                   "  [--record-max-mb N] [--time-offset-seconds N] [--storage-mount DIR]\n"
+                   "  [--pair-camera-mac MAC] [--record-dir DIR] [--record-keyring DIR] [--record-encrypt 0|1]\n"
+                   "  [--rtsp-port PORT] [--rtsp-bind IPv4] [--rtsp-auth-file FILE] [--nas-mount DIR]\n");
+#endif
     fprintf(stderr,"vava-server --keys FILE --state-dir DIR [--bind IPv4] [--port 3731]\n"
                    "  [--web-port PORT] [--web-bind IPv4] [--web-admin-password-file FILE]\n"
-                   "  [--web-dir DIR] [--web-origin ORIGIN] [--web-cert FILE --web-key FILE] [--media-ffmpeg ABSOLUTE_PATH]\n"
+                   "  First Web visit creates an administrator unless a private bootstrap file is supplied.\n  [--web-dir DIR] [--web-origin ORIGIN] [--web-cert FILE --web-key FILE] [--media-ffmpeg ABSOLUTE_PATH]\n"
+                   "  [--live-transcode 0|1] [--nvr-dir PRIVATE_DIR] [--nvr-quota-mb 5120]\n"
                    "  [--file-dir PRIVATE_DIR] [--file-keyring PRIVATE_DIR] [--file-limit 1024] [--file-quota-mb 1024]\n"
                    "  [--history-limit 1024] [--event-history-limit 8192] [--request-window-seconds 60]\n"); return 2;
 }

@@ -6,6 +6,7 @@
 struct http_request {
     char method[8], path[256], authorization[256], body[2048];
     char host[128], origin[160], content_type[80], cors_method[16], cors_headers[128];
+    char ingress_key[65], ingress_user[64];
     bool has_origin;
 };
 /* One request per connection. No chunked body or pipelining. */

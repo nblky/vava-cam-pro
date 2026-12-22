@@ -34,6 +34,34 @@ class LiveTests(WebMediaTests):
     def released(self):
         return not self.local_status()['devices'][0]['viewers'] and not self.local_status()['devices'][0]['live_requested']
 
+    def test_native_standard_fmp4_revocation_releases_shared_upstream(self):
+        from continuous_media import fixtures
+        samples=fixtures(self.root/'native-source',[0,0])
+        self.prepare()
+        code,credential,_=self.web('/api/v1/integration-credentials',{'name':'native-media','stations':'BASE_A','permissions':3},self.token)
+        self.assertEqual(code,200,credential)
+        c=http.client.HTTPConnection('127.0.0.1',self.web_port,timeout=15)
+        c.request('GET','/api/v1/integration/BASE_A/cameras/0/SIM-EVENT-0001/live',headers={'Authorization':'Bearer '+credential['token']})
+        self.addCleanup(c.close)
+        response=c.getresponse();self.assertEqual(response.status,200);self.assertEqual(response.getheader('Content-Type'),'video/mp4')
+        self.wait(lambda:self.local_status()['devices'][0]['viewers']==1)
+        chunks=[]
+        def read():
+            try:
+                while data:=response.read1(32768):chunks.append(data)
+            except (http.client.IncompleteRead,ConnectionError):pass
+        thread=threading.Thread(target=read);thread.start()
+        try:
+            self.wait(lambda:self.camera.live)
+            for ms,kind,data,_ in samples:
+                self.send_frames([(ms,kind,data)]);self.camera.step(.03)
+            self.web('/api/v1/integration-credentials/revoke',{'id':credential['id']},self.token)
+            thread.join(5);self.assertFalse(thread.is_alive());self.wait(self.released,5)
+            data=b''.join(chunks);self.assertIn(b'ftyp',data);self.assertNotIn(b'MVL2',data[:16])
+            target=self.root/'native.mp4';target.write_bytes(data)
+            self.assertEqual({s['codec_name'] for s in self.probe(target)['streams']},{'h264','aac'})
+        finally:c.close();thread.join(5)
+
     def test_live_ts_and_mp4_and_disconnect_release(self):
         self.prepare()
         for format in ['ts','mp4']:

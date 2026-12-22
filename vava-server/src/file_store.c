@@ -1,5 +1,6 @@
 #include "directory_scan.h"
 #include "file_store.h"
+#include "record_timeline.h"
 #include "archive_cipher.h"
 #include <dirent.h>
 #include <errno.h>
@@ -405,10 +406,13 @@ static int newest_first(const void *a,const void *b) {
     return x->id==y->id?0:x->id>y->id?-1:1;
 }
 bool file_store_list_filtered(struct file_store *s,const char *device,unsigned page,const char *storage,const char *serial,char *out,size_t size) {
-    if (!s || !out || !size || !myvava_id_valid(device) || page>4096 || (storage&&*storage&&strcmp(storage,"cloud")&&strcmp(storage,"tf_export")&&strcmp(storage,"tf_preview")&&strcmp(storage,"legacy_import"))) return false;
+    return file_store_list_range(s,device,page,storage,serial,0,0,out,size);
+}
+bool file_store_list_range(struct file_store *s,const char *device,unsigned page,const char *storage,const char *serial,uint64_t from,uint64_t to,char *out,size_t size) {
+    if (((from||to)&&(!from||to<=from)) || !s || !out || !size || !myvava_id_valid(device) || page>4096 || (storage&&*storage&&strcmp(storage,"cloud")&&strcmp(storage,"tf_export")&&strcmp(storage,"tf_preview")&&strcmp(storage,"legacy_import"))) return false;
     const struct entry **ordered=malloc(s->limit*sizeof(*ordered));if(!ordered)return false;
     pthread_mutex_lock(&s->lock); unsigned total=0,returned=0;
-    for (unsigned i=0;i<s->count;++i)if(matches(&s->entries[i],device,storage,serial))ordered[total++]=&s->entries[i];
+    for (unsigned i=0;i<s->count;++i)if(matches(&s->entries[i],device,storage,serial)&&(!to||(s->entries[i].file.clock_valid&&record_time_overlaps(s->entries[i].file.unix_seconds,s->entries[i].file.last_ms-s->entries[i].file.first_ms,from,to))))ordered[total++]=&s->entries[i];
     qsort(ordered,total,sizeof(*ordered),newest_first);
     size_t used=(size_t)snprintf(out,size,"{\"ok\":true,\"total\":%u,\"page\":%u,\"quota\":%" PRIu64 ",\"reserved\":%" PRIu64 ",\"encrypted\":%s,\"files\":[",total,page,s->quota,s->reserved,s->keys?"true":"false");
     for (unsigned i=page*16;i<total && returned<16 && used<size;++i) {
@@ -474,3 +478,22 @@ int file_store_policy_set(struct file_store *s,unsigned revision,bool enabled,un
 }
 
 void file_store_enable_retention(struct file_store *s){if(!s)return;pthread_mutex_lock(&s->lock);s->retention_running=true;pthread_cond_signal(&s->wake);pthread_mutex_unlock(&s->lock);}
+
+bool file_store_next_cloud(struct file_store *s,const char *device,uint64_t since,uint64_t after,struct myvava_file *out){
+    if(!s)return false;bool found=false;pthread_mutex_lock(&s->lock);for(unsigned i=0;i<s->count;++i){struct entry *e=&s->entries[i];if(e->committed&&!e->deleting&&!strcmp(e->device,device)&&!strcmp(storage_kind(e),"cloud")&&e->committed_at>=since&&e->file.id>after&&(!found||e->file.id<out->id)){*out=e->file;found=true;}}pthread_mutex_unlock(&s->lock);return found;
+}
+
+bool file_store_timeline(struct file_store *s,const char *device,const char *storage,const char *serial,uint64_t from,uint64_t to,char *out,size_t size){
+    struct record_timeline t;if(!s||!myvava_id_valid(device)||!storage||(strcmp(storage,"cloud")&&strcmp(storage,"legacy_import"))||!record_timeline_init(&t,from,to))return false;
+    pthread_mutex_lock(&s->lock);
+    for(unsigned i=0;i<s->count;++i){const struct entry *e=&s->entries[i];if(!e->committed||e->deleting||!matches(e,device,storage,serial))continue;
+        record_timeline_add(&t,e->file.unix_seconds,e->file.last_ms-e->file.first_ms,e->file.clock_valid,e->file.file_type);}
+    bool ok=record_timeline_json(&t,storage,0,out,size);pthread_mutex_unlock(&s->lock);return ok;
+}
+
+/* Cached objects only: never fetch from Agent or wake a camera for an image. */
+uint64_t file_store_latest(struct file_store *s,const char *device,const char *serial){
+    if(!s)return 0;uint64_t id=0,latest=0;pthread_mutex_lock(&s->lock);
+    for(unsigned i=0;i<s->count;++i){struct entry *e=&s->entries[i];if(e->committed&&!e->deleting&&!strcmp(e->device,device)&&!strcmp(e->file.serial,serial)&&(!id||e->committed_at>=latest)){id=e->file.id;latest=e->committed_at;}}
+    pthread_mutex_unlock(&s->lock);return id;
+}

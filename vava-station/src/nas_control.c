@@ -71,7 +71,7 @@ static void *worker(void *arg){struct nas_control *c=arg;pthread_mutex_lock(&c->
             uint64_t capacity[2]={0};int result=operation(c,&lease,enable?"prepare":"unmount",capacity);if(!result&&enable)result=operation(c,&lease,"probe",capacity);
             pthread_mutex_lock(&c->lock);c->active=false;
             if(c->revision==lease.revision){c->applied=lease.revision;c->checked=(uint64_t)time(NULL);c->retry_at=myvava_millis()+30000;c->ready=enable&&!result;c->total=capacity[0];c->available=capacity[1];
-                strcpy(c->phase,result?"retry_wait":enable?"ready":"disabled");snprintf(c->error,sizeof(c->error),"%s",result==0?"":result==15?"operation_cancelled_or_timed_out":result==21?"nfs_mount_unavailable_or_mismatched":result==22?"nfs_unwritable_or_unsafe":result==26?"nfs_probe_failed":"nfs_operation_failed");
+                strcpy(c->phase,result?"retry_wait":enable?"ready":"disabled");snprintf(c->error,sizeof(c->error),"%s",result==0?"":result==15?"operation_cancelled_or_timed_out":result==21?"nfs_mount_unavailable_or_mismatched":result==22?"nfs_unwritable_or_unsafe":result==26?"nfs_probe_failed":result==30?"nfs_write_permission_denied":result==31?"nfs_read_only":result==32?"nfs_required_operation_unsupported":"nfs_operation_failed");
                 if(result&&!enable)c->retry=true;
             }
             /* Retry failures with a deadline, not a busy respawn loop. */
@@ -117,6 +117,6 @@ const char *nas_control_action(struct nas_control *c,uint32_t revision,const cha
     if(!error){c->retry=true;pthread_cond_signal(&c->wake);}pthread_mutex_unlock(&c->lock);return error;
 }
 bool nas_control_json(struct nas_control *c,char *out,size_t size){if(!c)return false;pthread_mutex_lock(&c->lock);
-    int n=snprintf(out,size,"{\"ok\":true,\"revision\":%u,\"applied_revision\":%u,\"enabled\":%s,\"ready\":%s,\"host\":\"%s\",\"export\":\"%s\",\"phase\":\"%s\",\"error\":\"%s\",\"total_bytes\":%" PRIu64 ",\"available_bytes\":%" PRIu64 ",\"checked_unix_seconds\":%" PRIu64 ",\"active_copies\":%u,\"format\":\"mpegts-h264-aac\",\"archive_formats\":[\"ts\",\"mp4\"]}",c->revision,c->applied,c->enabled?"true":"false",c->ready?"true":"false",!strcmp(c->host,"unconfigured")?"":c->host,c->export_path,c->phase,c->error,c->total,c->available,c->checked,c->leases);
+    int n=snprintf(out,size,"{\"ok\":true,\"revision\":%u,\"applied_revision\":%u,\"enabled\":%s,\"ready\":%s,\"host\":\"%s\",\"export\":\"%s\",\"phase\":\"%s\",\"error\":\"%s\",\"total_bytes\":%" PRIu64 ",\"available_bytes\":%" PRIu64 ",\"checked_unix_seconds\":%" PRIu64 ",\"active_copies\":%u,\"permission_model\":\"nas_server_acl\",\"format\":\"mp4-h264-aac\",\"source_format\":\"mpegts-h264-aac\",\"archive_formats\":[\"mp4\"]}",c->revision,c->applied,c->enabled?"true":"false",c->ready?"true":"false",!strcmp(c->host,"unconfigured")?"":c->host,c->export_path,c->phase,c->error,c->total,c->available,c->checked,c->leases);
     pthread_mutex_unlock(&c->lock);return n>=0&&(size_t)n<size;
 }

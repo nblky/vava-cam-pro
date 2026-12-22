@@ -109,6 +109,8 @@ struct task_store *task_store_open(const char *directory, unsigned limit) {
         "CREATE TABLE clip_states(device TEXT NOT NULL,serial TEXT NOT NULL,clip TEXT NOT NULL,state INTEGER NOT NULL,PRIMARY KEY(device,serial,clip));"
         "INSERT INTO clip_states SELECT device,serial,clip,max(CASE hex(substr(payload,78,1)) WHEN '05' THEN 1 WHEN '06' THEN 2 WHEN '09' THEN 3 WHEN '08' THEN 4 WHEN '0A' THEN 4 ELSE 0 END) FROM events WHERE clip!='0000000000000000' GROUP BY device,serial,clip;"
         "PRAGMA user_version=4; COMMIT;"))goto failed;
+    if(!sql(s,"CREATE TABLE IF NOT EXISTS event_offsets(device TEXT PRIMARY KEY,tip INTEGER NOT NULL,pruned INTEGER NOT NULL);"
+        "INSERT OR IGNORE INTO event_offsets SELECT device,max(id),CASE WHEN (SELECT pruned FROM event_stats WHERE id=1)>0 THEN min(id)-1 ELSE 0 END FROM events GROUP BY device;"))goto failed;
     sqlite3_stmt *q=prepare(s,"PRAGMA quick_check");
     bool valid=q && sqlite3_step(q)==SQLITE_ROW && !strcmp((const char *)sqlite3_column_text(q,0),"ok");
     sqlite3_finalize(q);
@@ -293,6 +295,8 @@ int event_store_put(struct task_store *s, const char *device, const uint8_t data
     uint64_t retained;
     if (!scalar(s,"SELECT count(*) FROM events",&retained)) goto failed;
     if (retained>=limit) {
+        q=prepare(s,"INSERT INTO event_offsets(device,tip,pruned) SELECT device,max(id),max(id) FROM (SELECT device,id FROM events ORDER BY id LIMIT ?) GROUP BY device ON CONFLICT(device) DO UPDATE SET pruned=max(pruned,excluded.pruned)");
+        if(!q)goto failed;sqlite3_bind_int64(q,1,(sqlite3_int64)(retained-limit+1));if(!finish(q))goto failed;
         q=prepare(s,"DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY id LIMIT ?)");
         if (!q) goto failed;
         sqlite3_bind_int64(q,1,(sqlite3_int64)(retained-limit+1));
@@ -308,6 +312,9 @@ int event_store_put(struct task_store *s, const char *device, const uint8_t data
     sqlite3_bind_int64(q,4,(sqlite3_int64)time(NULL)); sqlite3_bind_int64(q,5,(sqlite3_int64)(e.sequence-previous-1));
     blob(q,6,data,MYVAVA_EVENT_SIZE);char clip[17];uint8_t raw_id[8];for(unsigned i=0;i<8;++i)raw_id[7-i]=(uint8_t)(e.related_id>>(i*8));myvava_hex(raw_id,8,clip);
     string(q,7,myvava_event_category(e.kind));string(q,8,e.serial);string(q,9,clip);if(!finish(q))goto failed;
+    sqlite3_int64 inserted=sqlite3_last_insert_rowid(s->db);
+    q=prepare(s,"INSERT INTO event_offsets(device,tip,pruned) VALUES(?,?,0) ON CONFLICT(device) DO UPDATE SET tip=excluded.tip");
+    if(!q)goto failed;string(q,1,device);sqlite3_bind_int64(q,2,inserted);if(!finish(q))goto failed;
     if(e.related_id){unsigned state=e.kind==MVE_RECORD_START?1:e.kind==MVE_RECORD_STOP_REQUEST?2:e.kind==MVE_RECORD_FAILED?3:(e.kind==MVE_RECORD_COMMITTED||e.kind==MVE_RECORD_RECOVERED)?4:0;
         q=prepare(s,"INSERT INTO clip_states(device,serial,clip,state) VALUES(?,?,?,?) ON CONFLICT(device,serial,clip) DO UPDATE SET state=max(state,excluded.state)");if(!q)goto failed;
         string(q,1,device);string(q,2,e.serial);string(q,3,clip);sqlite3_bind_int(q,4,(int)state);if(!finish(q))goto failed;
@@ -338,4 +345,19 @@ int event_store_filtered(struct task_store *s,const char *device,uint64_t before
 bool event_store_stats(struct task_store *s, uint64_t *count, uint64_t *pruned, uint64_t *streams) {
     return scalar(s,"SELECT count(*) FROM events",count) && scalar(s,"SELECT pruned FROM event_stats WHERE id=1",pruned) &&
         scalar(s,"SELECT count(*) FROM event_streams",streams);
+}
+bool event_store_bounds(struct task_store *s,const char *device,uint64_t *tip,uint64_t *pruned) {
+    *tip=*pruned=0;sqlite3_stmt *q=prepare(s,"SELECT tip,pruned FROM event_offsets WHERE device=?");if(!q)return false;
+    string(q,1,device);int rc=sqlite3_step(q);if(rc==SQLITE_ROW){*tip=(uint64_t)sqlite3_column_int64(q,0);*pruned=(uint64_t)sqlite3_column_int64(q,1);}
+    bool ok=rc==SQLITE_ROW||rc==SQLITE_DONE;return sqlite3_finalize(q)==SQLITE_OK&&ok;
+}
+int event_store_after(struct task_store *s,const char *device,uint64_t after,struct stored_event *out,unsigned capacity) {
+    if(after>INT64_MAX||!capacity||capacity>32)return -1;
+    sqlite3_stmt *q=prepare(s,"SELECT id,received_at,gap,payload FROM events WHERE device=? AND id>? ORDER BY id LIMIT ?");if(!q)return -1;
+    string(q,1,device);sqlite3_bind_int64(q,2,(sqlite3_int64)after);sqlite3_bind_int(q,3,(int)capacity);int count=0,rc;
+    while((rc=sqlite3_step(q))==SQLITE_ROW){
+        if((unsigned)count>=capacity||!myvava_event_decode(sqlite3_column_blob(q,3),(size_t)sqlite3_column_bytes(q,3),&out[count].event))break;
+        out[count].id=(uint64_t)sqlite3_column_int64(q,0);out[count].received_at=(uint64_t)sqlite3_column_int64(q,1);out[count].gap=(uint64_t)sqlite3_column_int64(q,2);out[count].clip_state=0;++count;
+    }
+    bool ok=rc==SQLITE_DONE;if(sqlite3_finalize(q)!=SQLITE_OK)ok=false;return ok?count:-1;
 }

@@ -8,7 +8,7 @@
 #define MVM_LEASE_MS 2500
 #define MVM_FRAMING_OPTION 65002u
 #define MVM_FRAMING_VERSION 2u
-struct mvm_lease {uint64_t id;char serial[32];bool talk;unsigned framing;};
+struct mvm_lease {uint64_t id;char serial[32];bool talk,source1080;unsigned framing;};
 struct mvm_talk {uint64_t lease;uint32_t sequence;unsigned slot;size_t length;uint8_t data[MVM_TALK_MAX];};
 struct mvm_client;
 struct mvm_client *mvm_client_new(void);

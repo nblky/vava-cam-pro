@@ -49,3 +49,13 @@ __pycache__/
 *.webm
 *.ipk
 *.apk
+
+# Local camera registration, event files and Mac service state
+initial-password
+camera-ip
+battery.cache
+record-keys
+private-backups/
+*.ts
+*.ts.part
+*.log

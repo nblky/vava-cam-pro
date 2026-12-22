@@ -2,7 +2,9 @@
 """Stable TF query contracts through local IPC, DTLS and the management API."""
 import json
 import socket
+import subprocess
 import unittest
+from pathlib import Path
 from sdk_archive import ArchiveTests, CAM, STAMP, sdk
 from sdk_exports import ExportTests
 
@@ -26,14 +28,31 @@ class RecordApiTests(ArchiveTests):
         second=self.query(first['next_before'],first['storage_generation'],remote=True)
         self.assertEqual([int(r['id'],16) for r in second['records']],list(range(19,3,-1)))
         last=self.query(second['next_before'],second['storage_generation']);self.assertEqual([int(r['id'],16) for r in last['records']],[3,2,1]);self.assertFalse(last['has_more'])
-        filtered=self.query(begin=STAMP+10,end=STAMP+20);self.assertEqual(filtered['total'],10)
-        self.assertEqual([int(r['id'],16) for r in filtered['records']],list(range(19,9,-1)))
+        filtered=self.query(begin=STAMP+10,end=STAMP+20);self.assertEqual(filtered['total'],11)
+        self.assertEqual([int(r['id'],16) for r in filtered['records']],list(range(19,8,-1)))
         self.assertTrue(all(r['storage']=='tf' and r['serial']==CAM and r['slot']==0 and r['duration_ms']>0 for r in filtered['records']))
-        self.assertEqual(self.query(begin=STAMP+35,end=STAMP+37)['total'],0)
+        self.assertEqual(self.query(begin=STAMP+35,end=STAMP+37)['total'],1)
         self.assertEqual(self.query(first['next_before'],first['storage_generation']+1)['error'],'storage_generation_conflict')
         self.assertEqual(self.query(first['next_before'])['error'],'invalid_record_query')
         self.assertEqual(self.query(begin=STAMP,end=STAMP)['error'],'invalid_record_query')
         self.assertEqual(self.command('if-serial WRONG record-query 0 0000000000000000 0 0 0')['error'],'camera_identity_changed')
+
+    def test_day_summary_is_not_paginated_and_tracks_delete_identity_and_generation(self):
+        self.seed([(i,STAMP+i*30,CAM,0,1) for i in range(1,71)]+[(71,STAMP,CAM,0,0),(72,STAMP,'OTHER-CAMERA',1,1)])
+        self.boot(self.archive_options());self.online(45)
+        begin=STAMP-1;end=STAMP+86400
+        line=f'if-serial {CAM} record-timeline 0 0 {begin} {end}'
+        result=self.command(line);self.assertTrue(result['ok']);self.assertEqual(result['total'],70)
+        # vavactl enforces newline framing, unlike the generic Python client.
+        cli=subprocess.run([str(Path(sdk.STATION).with_name('vavactl')),'-s',str(self.station_socket),*line.split()],capture_output=True,timeout=8)
+        self.assertEqual(cli.returncode,0,cli.stderr);self.assertEqual(json.loads(cli.stdout),result)
+        self.assertEqual(result['bin_count'],288);self.assertEqual(result['unknown_clock'],1)
+        self.assertGreater(len(result['buckets']),1);self.assertLess(len(json.dumps(result)),8192)
+        self.assertEqual(self.command(f'record-timeline-all 0 {begin} {end}')['total'],71)
+        self.delete(70);self.assertEqual(self.command(line)['total'],69)
+        self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} record-timeline 0 {result["storage_generation"]+1} {begin} {end}')['error'],'storage_generation_conflict')
+        self.assertEqual(sdk.request(self.station_socket,f'if-serial WRONG record-timeline 0 0 {begin} {end}')['error'],'camera_identity_changed')
+        self.assertEqual(sdk.request(self.station_socket,f'record-timeline-all 0 {begin} {end+172800}')['error'],'invalid_record_query')
 
     def test_details_active_deleted_readers_and_catalog_failure_are_distinct(self):
         self.begin();active=sdk.request(self.station_socket,f'if-serial {CAM} record-info 0 {self.record_id}')
@@ -44,17 +63,34 @@ class RecordApiTests(ArchiveTests):
         row=self.finish()['records'][0]
         info=sdk.request(self.station_socket,f'if-serial {CAM} record-info 0 {row["id"]}')
         self.assertEqual(info['state'],'committed');self.assertEqual(info['record'],row)
+        generation=info['storage_generation']
+        self.assertGreater(generation,0);self.assertLess(generation,2**53)
+        for command in ('record-get','record-delete'):
+            self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} {command} 0 {row["id"]} {generation+1}')['error'],'storage_generation_conflict')
+            self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} {command} 0 {row["id"]} 0')['error'],'invalid_storage_generation')
+        # More failed guards than the reader limit must not leak read leases.
+        for _ in range(6):
+            self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} record-get 0 {row["id"]} {generation+1}')['error'],'storage_generation_conflict')
         peer=socket.socket(socket.AF_UNIX);peer.settimeout(4);peer.connect(str(self.station_socket))
         try:
-            peer.sendall(f'if-serial {CAM} record-get 0 {row["id"]}\n'.encode());header=b''
+            peer.sendall(f'if-serial {CAM} record-get 0 {row["id"]} {generation}\n'.encode());header=b''
             while not header.endswith(b'\n'):header+=peer.recv(1)
             self.assertTrue(json.loads(header)['ok'])
             self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} record-delete 0 {row["id"]}')['error'],'record_in_use')
         finally:peer.close()
-        self.wait(lambda:sdk.request(self.station_socket,f'if-serial {CAM} record-delete 0 {row["id"]}')['ok'])
+        self.wait(lambda:sdk.request(self.station_socket,f'if-serial {CAM} record-delete 0 {row["id"]} {generation}')['ok'])
         self.assertEqual(sdk.request(self.station_socket,f'if-serial {CAM} record-delete 0 {row["id"]}')['error'],'record_not_found')
         missing=sdk.request(self.station_socket,f'if-serial {CAM} record-info 0 {row["id"]}')
         self.assertEqual(missing['state'],'missing');self.assertIsNone(missing['record'])
+
+    def test_standalone_generation_guards_survive_agent_restart(self):
+        row=self.clip();before=self.query()['storage_generation']
+        self.stop();self.boot();after=self.query()['storage_generation']
+        self.assertNotEqual(before,after)
+        for command in ('record-get','record-delete'):
+            result=sdk.request(self.station_socket,f'if-serial {CAM} {command} 0 {row["id"]} {before}')
+            self.assertEqual(result['error'],'storage_generation_conflict')
+        self.assertTrue(sdk.request(self.station_socket,f'if-serial {CAM} record-delete 0 {row["id"]} {after}')['ok'])
 
     def test_unreadable_catalog_never_reports_a_known_clip_as_missing(self):
         self.seed([(i,STAMP+i,CAM,0,1) for i in range(1,65)]);self.boot(self.archive_options())
@@ -126,6 +162,12 @@ class RecordWebTests(ExportTests):
             task=self.wait(lambda:(t:=self.web(f'/api/v1/devices/BASE_A/tasks/{task["epoch"]}/{task["id"]}',token=viewer)[1]).get('state')=='completed' and t)
             result=json.loads(task['result']);self.assertTrue(result['ok'],result)
             record=result['records'][0] if name=='record-query' else result['record'];self.assertEqual(record,row)
+        start=max(1,row['unix_seconds']-1);end=start+86400
+        for name,args,guard in [('record-timeline',['0','0',str(start),str(end)],{'camera_serial':CAM}),('record-timeline-all',['0',str(start),str(end)],{})]:
+            code,task,_=self.submit_web(viewer,{'command':name,'args':args,**guard});self.assertEqual(code,200,task)
+            task=self.wait(lambda:(t:=self.web(f'/api/v1/devices/BASE_A/tasks/{task["epoch"]}/{task["id"]}',token=viewer)[1]).get('state')=='completed' and t)
+            summary=json.loads(task['result']);self.assertTrue(summary['ok'],summary);self.assertEqual(summary['bin_count'],288)
+            self.assertEqual(summary['total'],int(row['clock_valid']));self.assertEqual(summary['unknown_clock'],int(not row['clock_valid']))
         self.assertEqual(self.submit_web(viewer,{'command':'record-delete','args':['0',row['id']],'camera_serial':CAM})[0],403)
 
 if __name__=='__main__':

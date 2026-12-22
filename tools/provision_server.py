@@ -28,12 +28,11 @@ def main():
         (a.destination/sub).mkdir(mode=0o700)
     key = secrets.token_hex(32)
     (a.destination/'config/devices.keys').write_text(a.device_id+' '+key+'\n')
-    (a.destination/'config/initial-admin-password').write_text(secrets.token_urlsafe(24)+'\n')
     (a.destination/'agent/server-key').write_text(key+'\n')
     subprocess.run([str(a.server_binary.resolve()), '--storage-key-create', str((a.destination/'data/record-keys').resolve())], check=True, stdout=subprocess.DEVNULL)
     subprocess.run([str(a.server_binary.resolve()), '--keys-check', str((a.destination/'config/devices.keys').resolve())], check=True, stdout=subprocess.DEVNULL)
     print(json.dumps({'directory': str(a.destination.resolve()), 'device_id': a.device_id,
-                      'initial_password_file': str((a.destination/'config/initial-admin-password').resolve()),
+                      'web_setup_required': True,
                       'agent_key_file': str((a.destination/'agent/server-key').resolve()),
                       'services_changed': False}, ensure_ascii=False, indent=2))
 if __name__ == '__main__':

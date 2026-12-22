@@ -45,6 +45,11 @@ static void storage_sources(void) {
     uint64_t cache=UINT64_C(0xa000000000000001),import=UINT64_C(0xb000000000000001);
     commit_small(s,cache,"CAM_A",false);commit_small(s,import,"CAM_A",true);
     for(unsigned i=1;i<=20;++i)commit_small(s,i,i<=18?"CAM_A":"CAM_B",false);
+    CHECK(file_store_timeline(s,"BASE_A","cloud","CAM_A",1599999999,1600086399,out,sizeof(out)));
+    CHECK(strstr(out,"\"total\":18")&&strstr(out,"\"storage\":\"cloud\""));
+    CHECK(file_store_timeline(s,"BASE_A","legacy_import",NULL,1599999999,1600086399,out,sizeof(out))&&strstr(out,"\"total\":1"));
+    CHECK(!file_store_timeline(s,"BASE_A","tf_export",NULL,1599999999,1600086399,out,sizeof(out)));
+    CHECK(file_store_list_range(s,"BASE_A",0,"cloud","CAM_A",1600000099,1600000101,out,sizeof(out))&&strstr(out,"\"total\":1"));
     char first[16384],second[16384];
     CHECK(file_store_list_filtered(s,"BASE_A",0,"cloud","CAM_A",first,sizeof(first)));
     CHECK(strstr(first,"\"total\":18"));CHECK(!strstr(first,"a000000000000001"));CHECK(!strstr(first,"CAM_B"));

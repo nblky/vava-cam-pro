@@ -10,11 +10,11 @@
 #include <libswresample/swresample.h>
 #define OUTPUT_MAX (512u*1024u)
 struct live_mux {
-    live_emit emit;void *arg;bool failed,started;uint64_t origin,last_video_ms;uint32_t epoch,fragment_sequence;
+    live_emit emit;void *arg;bool failed,started,fixed_origin;uint64_t origin,last_video_ms;uint32_t epoch,fragment_sequence;
     struct h264_config config;
     AVFormatContext *format;AVIOContext *io;AVCodecContext *decoder,*encoder;SwrContext *resample;AVAudioFifo *fifo;
     AVPacket *video;int64_t video_pts,audio_next,audio_input_end;bool audio_clock,fragment_clock;int64_t fragment_at;
-    int64_t anchors[2];bool anchored[2];
+    int64_t anchors[2];bool anchored[2],fragment_video,fragment_key;
     uint8_t pending[OUTPUT_MAX],init[65536],fragment[OUTPUT_MAX];size_t used,init_size,fragment_size;
 };
 static uint32_t u32(const uint8_t *p){return (uint32_t)p[0]<<24|(uint32_t)p[1]<<16|(uint32_t)p[2]<<8|p[3];}
@@ -46,7 +46,7 @@ static int output(void *arg,const uint8_t *data,int len){
         if(!memcmp(box+4,"ftyp",4)){if(n>sizeof(m->init))return AVERROR_INVALIDDATA;memcpy(m->init,box,n);m->init_size=n;}
         else if(!memcmp(box+4,"moov",4)){if(n>sizeof(m->init)-m->init_size)return AVERROR_INVALIDDATA;memcpy(m->init+m->init_size,box,n);m->init_size+=n;if(!m->emit(m->arg,LIVE_INIT,m->epoch,m->init,m->init_size))return AVERROR(EIO);}
         else if(!memcmp(box+4,"moof",4)){if(m->fragment_size||!patch_fragment(m,box,n))return AVERROR_INVALIDDATA;memcpy(m->fragment,box,n);m->fragment_size=n;}
-        else if(!memcmp(box+4,"mdat",4)){if(!m->fragment_size||n>OUTPUT_MAX-m->fragment_size)return AVERROR_INVALIDDATA;memcpy(m->fragment+m->fragment_size,box,n);m->fragment_size+=n;if(!m->emit(m->arg,LIVE_MEDIA,m->epoch,m->fragment,m->fragment_size))return AVERROR(EIO);m->fragment_size=0;}
+        else if(!memcmp(box+4,"mdat",4)){if(!m->fragment_size||n>OUTPUT_MAX-m->fragment_size)return AVERROR_INVALIDDATA;memcpy(m->fragment+m->fragment_size,box,n);m->fragment_size+=n;if(m->fragment_key&&!m->emit(m->arg,LIVE_GOP,m->epoch,NULL,0))return AVERROR(EIO);if(!m->emit(m->arg,LIVE_MEDIA,m->epoch,m->fragment,m->fragment_size))return AVERROR(EIO);m->fragment_size=0;m->fragment_video=m->fragment_key=false;}
         at+=n;
     }
     memmove(m->pending,m->pending+at,m->used-at);m->used-=at;return len;
@@ -76,6 +76,9 @@ static bool packet(struct live_mux *m,AVPacket *p,unsigned track){
     int64_t when=av_rescale_q(p->dts,track?(AVRational){1,48000}:(AVRational){1,90000},(AVRational){1,1000});
     if(!m->anchored[track]){m->anchors[track]=p->dts;m->anchored[track]=true;}
     p->pts-=m->anchors[track];p->dts-=m->anchors[track];p->stream_index=(int)track;
+    /* Start a new fragment at every keyframe so a cached GOP is decodable. */
+    if(!track&&(p->flags&AV_PKT_FLAG_KEY)&&m->fragment_clock){if(av_write_frame(m->format,NULL)<0)return false;avio_flush(m->io);m->fragment_at=when;}
+    if(!track&&!m->fragment_video){m->fragment_video=true;m->fragment_key=(p->flags&AV_PKT_FLAG_KEY)!=0;}
     int result=av_write_frame(m->format,p);if(result<0)return false;
     /* Bound append frequency while retaining short audio/video fragments. */
     if(!m->fragment_clock){m->fragment_clock=true;m->fragment_at=when;}
@@ -130,7 +133,7 @@ static bool push(struct live_mux *m,const struct mvm_sample *s){
     if(m->started&&(s->timestamp<m->origin||s->timestamp-m->origin>INT64_MAX/90000))return false;
     if(s->audio){if(!m->started)return true;return audio(m,s);}
     bool key,changed;if(h264_config_frame(&m->config,s->data,s->size,&key,&changed)!=1||key!=s->key)return false;
-    if(!m->started){m->origin=s->timestamp;m->started=true;}
+    if(!m->started){if(!m->fixed_origin)m->origin=s->timestamp;if(s->timestamp<m->origin)return false;m->started=true;}
     int64_t pts=(int64_t)(s->timestamp-m->origin)*90;
     if(m->video->size){if(pts<=m->video_pts||pts-m->video_pts>15000*90)return false;m->video->duration=pts-m->video_pts;if(!packet(m,m->video,0))return false;av_packet_unref(m->video);}
     if(s->epoch!=m->epoch){if(!key)return false;close_format(m);m->epoch=s->epoch;if(!open_format(m))return false;}
@@ -138,11 +141,13 @@ static bool push(struct live_mux *m,const struct mvm_sample *s){
     if(av_new_packet(m->video,(int)s->size)<0)return false;size_t copied=h264_without_parameter_sets(s->data,s->size,m->video->data,s->size);if(!copied)return false;av_shrink_packet(m->video,(int)copied);m->video->pts=m->video->dts=pts;m->video->flags=key?AV_PKT_FLAG_KEY:0;m->video_pts=pts;m->last_video_ms=s->timestamp;return true;
 }
 bool live_mux_push(struct live_mux *m,const struct mvm_sample *s){if(!m)return false;bool ok=push(m,s);if(!ok){fprintf(stderr,"live mux rejected: epoch=%u audio=%u key=%u timestamp=%llu origin=%llu bytes=%zu\n",s->epoch,s->audio,s->key,(unsigned long long)s->timestamp,(unsigned long long)m->origin,s->size);m->failed=true;}return ok;}
+void live_mux_origin(struct live_mux *m,uint64_t timestamp){if(m&&!m->started){m->origin=timestamp;m->fixed_origin=true;}}
 void live_mux_free(struct live_mux *m){if(!m)return;m->failed=true;close_format(m);av_packet_free(&m->video);avcodec_free_context(&m->decoder);avcodec_free_context(&m->encoder);swr_free(&m->resample);av_audio_fifo_free(m->fifo);free(m);}
 #else
 struct live_mux {int unused;};
 bool live_mux_available(void){return false;}
 struct live_mux *live_mux_new(live_emit emit,void *arg){(void)emit;(void)arg;return NULL;}
+void live_mux_origin(struct live_mux *m,uint64_t timestamp){(void)m;(void)timestamp;}
 bool live_mux_push(struct live_mux *m,const struct mvm_sample *s){(void)m;(void)s;return false;}
 void live_mux_free(struct live_mux *m){free(m);}
 #endif

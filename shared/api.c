@@ -3,11 +3,11 @@
 #include <stdio.h>
 #include <string.h>
 
-#define STATION_COMMANDS "status", "list", "capabilities", "events", "clock-valid", "storage-cleanup", "storage-policy", "storage-policy-set", "pair-open", "pair-close", "upload-rate", "nas-status", "nas-config", "nas-control", "record-cameras", "record-query-all"
+#define STATION_COMMANDS "status", "list", "capabilities", "events", "clock-valid", "storage-cleanup", "storage-policy", "storage-policy-set", "pair-open", "pair-close", "upload-rate", "nas-status", "nas-config", "nas-control", "record-cameras", "record-query-all", "record-timeline-all"
 #define CAMERA_COMMANDS "settings", "policy", "live-quality", "name", "forget", "remove", "remove-confirm", "reset", "configure", "configure-many", "configure-pir", \
     "apply-settings", "clear-settings", "policy-config", "arm", "enable", "plan", "timezone", \
     "record-duration", "idle-sleep", "set", "pir-mode", "live", "stop", "wake", "sleep", "iframe", \
-    "record", "record-info","record-query","record-list", "record-get", "record-delete", "snapshot", "upload-list", "nas-list", \
+    "record", "record-info","record-query","record-timeline","record-list", "record-get", "record-delete", "snapshot", "upload-list", "nas-list", \
     "record-export", "record-preview", "export-list", "export-cancel", "export-retry", "export-forget", "upload-task", "nas-task"
 static const char *const station_commands[]={STATION_COMMANDS};
 static const char *const camera_commands[]={CAMERA_COMMANDS};
@@ -116,7 +116,7 @@ const char *api_capabilities(bool web_ui) {
         "{\"ok\":true,\"api_version\":\"1\",\"software_version\":\"0.10.0\",\"web_ui\":%s,"
         "\"auth\":\"bearer\",\"camera_guard_required\":true,\"max_cameras\":4,"
         "\"features\":{\"pairing\":true,\"settings\":true,\"recording_download\":true,"
-        "\"rtsp_h264\":true,\"browser_playback\":false,\"event_history\":false,\"recording_audio\":false},\"commands\":[",
+        "\"rtsp_h264\":true,\"browser_playback\":true,\"event_history\":true,\"recording_audio\":true},\"commands\":[",
         web_ui?"true":"false");
     const char *const *groups[]={station_commands,camera_commands};
     const size_t sizes[]={sizeof(station_commands)/sizeof(*station_commands),sizeof(camera_commands)/sizeof(*camera_commands)};

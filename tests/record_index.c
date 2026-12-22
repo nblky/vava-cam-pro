@@ -13,5 +13,9 @@ int main(void){char dir[]="/tmp/myvava-index-XXXXXX";CHECK(mkdtemp(dir));CHECK(r
     for(unsigned i=1;i<=9900;++i)CHECK(record_index_remove(i));CHECK(!record_index_has(100));
     r.id=10001;r.slot=2;strcpy(r.serial,"CAM-2");CHECK(record_index_add(&r));CHECK(record_index_count()==101);
     CHECK(record_index_get(0,"CAM-0",10000,&r)&&r.frames==10000&&r.file_type==5&&r.detection_type==10000);CHECK(record_index_get(2,"CAM-2",10001,&r));
+    r.id=10002;r.clock_valid=true;r.unix_seconds=86399;r.first_ms=0;r.last_ms=2000;r.file_type=7;CHECK(record_index_add(&r));
+    struct record_timeline t;CHECK(record_timeline_init(&t,86400,172800));CHECK(record_index_timeline(2,"CAM-2",&t));CHECK(t.total==1&&t.kinds[0]==4);
+    bool more=false;CHECK(record_index_query(2,"CAM-2",0,86400,86401,batch,16,&total,&more)==1&&batch[0].id==10002);
+    CHECK(record_index_remove(10002));CHECK(record_timeline_init(&t,86400,172800));CHECK(record_index_timeline(2,"CAM-2",&t)&&t.total==0);
     record_index_close();CHECK(record_index_open(dir));CHECK(record_index_count()==0);record_index_close();char name[1024];snprintf(name,sizeof(name),"%s/.catalog.cache",dir);unlink(name);rmdir(dir);puts("record index: 10000 rows, identity pages, bounded scanning, compaction and rebuild passed");return 0;
 }

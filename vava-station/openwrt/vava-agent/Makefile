@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 PKG_NAME:=vava-agent
 PKG_VERSION:=0.10.0
-PKG_RELEASE:=1
+PKG_RELEASE:=4
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_BUILD_PARALLEL:=1
 include $(INCLUDE_DIR)/package.mk
@@ -16,8 +16,8 @@ define Package/vava-agent
 endef
 
 define Package/vava-agent/description
-  Camera-facing service with dedicated AP pairing, low-power control, encrypted
-  event clips and outbound CoAP/DTLS communication with your VAVA server.
+  Camera-facing service with dedicated AP pairing, low-power control, optional
+  encrypted event clips and outbound CoAP/DTLS communication with your VAVA server.
   No web server, SQLite or FFmpeg on the agent. NFS support is optional.
 endef
 
@@ -47,6 +47,8 @@ define Package/vava-agent/install
 	$(INSTALL_BIN) ./files/vava-agent-unpair $(1)/usr/libexec/vava-agent-unpair
 	$(INSTALL_BIN) ./files/vava-agent-reset $(1)/usr/libexec/vava-agent-reset
 	$(INSTALL_BIN) ./files/vava-agent-name $(1)/usr/libexec/vava-agent-name
+	$(INSTALL_BIN) ./files/vava-agent-records $(1)/usr/libexec/vava-agent-records
+	$(INSTALL_BIN) ./files/vava-agent-record-delete $(1)/usr/libexec/vava-agent-record-delete
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/ntp
 	$(INSTALL_BIN) ./files/vava-ntp $(1)/etc/hotplug.d/ntp/95-vava-agent
 	$(INSTALL_DIR) $(1)/usr/share/licenses/myvava-sdk/minimp4

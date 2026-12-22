@@ -1,12 +1,20 @@
 #include "protocol.h"
 #include "registry.h"
+#include "pairing.h"
 #include "rtsp.h"
 #include "settings.h"
 #include "link_recovery.h"
+#include "camera_power.h"
+#if VAVA_EMBEDDED
+#include "battery_history.h"
+#endif
 #include "h264.h"
 #include "desired.h"
 #include "profile.h"
 #include "platform.h"
+#ifdef __APPLE__
+#include "darwin_neighbor.h"
+#endif
 #include "policy.h"
 #include "recorder.h"
 #include "record_archive.h"
@@ -24,7 +32,6 @@
 #include "storage_io.h"
 #include "sealed_file.h"
 #include "media.h"
-#include "pairing.h"
 #include "removal.h"
 #endif
 #include <arpa/inet.h>
@@ -58,6 +65,10 @@ struct client {
     uint64_t generation, born, last_rx, partial_since, tx_since;
     uint32_t peer;
     char mac[18];
+#if MYVAVA_SDK
+    /* A pending guest request lives only as long as its control connection. */
+    struct { uint64_t operation; char ticket[17], serial[32], mac[18]; uint8_t packet[128]; } guest;
+#endif
     uint8_t input[RTSP_INPUT_LIMIT]; size_t used;
     struct rtsp_session rtsp;
     uint8_t *body; size_t body_used;
@@ -90,6 +101,7 @@ struct camera {
     unsigned wake_attempts;
     bool control_ready, first_seen, sleep_seen, live_requested, manual_live, manual_wake;
     struct link_recovery recovery;
+    struct camera_power power;
     uint8_t first[116], heart[116];
     uint32_t last_reply;
     struct settings settings;
@@ -121,6 +133,9 @@ struct camera {
 };
 static struct client clients[MAX_CLIENTS];
 static struct camera cameras[4];
+#if VAVA_EMBEDDED
+static struct battery_history batteries[4];
+#endif
 static struct registration registry[4];
 static struct policy policies[4];
 static struct desired preferences[4];
@@ -134,10 +149,15 @@ static const char *storage_mount;
 static const char *ap_helper;
 static char default_record_dir[1024];
 static unsigned record_max_mb=128;
-static const char *state_dir="run", *bind_ip="127.0.0.1", *ssid="VAVA-Lab", *password_file;
+static const char *state_dir="run", *bind_ip="127.0.0.1", *ssid, *password_file;
+static bool local_pairing;
+static char pair_camera_mac[18];
+#if MYVAVA_SDK
+static bool review_pairing, identify_only;
+#endif
 static const char *pairing_serial;
 static const char *archive_serial;
-static const char *neighbor_file="/proc/net/arp", *rtsp_bind="127.0.0.1";
+static const char *neighbor_file, *rtsp_bind="127.0.0.1";
 static unsigned rtsp_port=8554;
 static bool rtsp_enabled;
 static const char *rtsp_auth_file;
@@ -156,13 +176,21 @@ static char api_authorization[256];
 static struct myvava_config server_config={.port=3731,.poll_ms=1000};
 static struct myvava_client *server_client;
 static struct mvm_client *remote_media;
-static struct {struct mvm_lease lease;uint64_t seen_id,generation,last_key,blocked;bool speaking;} remote_view[4];
+enum { LIVE_KEY_WAIT_MS=2000, LIVE_KEY_RETRIES=3 };
+static struct remote_view {
+    struct mvm_lease lease;
+    uint64_t seen_id,generation,blocked,source_deadline,retry_at;
+    uint32_t source_operation;
+    unsigned key_retries;
+    bool speaking,source_ready,has_video;
+} remote_view[4];
 static struct uploader *uploader;
 static struct nas *nas;
 static struct nas_config nas_config;
 static struct storage_io *storage_worker;
 static uint64_t sdk_storage_job;
 static const char *record_keyring;
+static int record_encrypt=-1; /* Unspecified preserves the keyring-based CLI default. */
 static char executable_path[1024];
 static struct myvava_events *event_spool;
 static const char *event_dir;
@@ -183,7 +211,12 @@ static uint32_t setting_sequence;
 static uint64_t removal_generation, removal_tx_end;
 #endif
 static int listeners[LISTENER_COUNT]={-1,-1,-1,-1,-1,-1}, udp_fd=-1, lock_fd=-1;
+#if VAVA_EMBEDDED
+#include "local_camera.h"
+static struct local_camera *embedded;
+#else
 static volatile sig_atomic_t stopping;
+#endif
 static unsigned watchers(int s);
 static void feed_rtsp(int i, const uint8_t *data, size_t n);
 static void rtsp_timers(int i, uint64_t now);
@@ -201,6 +234,19 @@ static bool camera_enabled(int s) {
 #endif
     return policies[s].enabled;
 }
+#if MYVAVA_SDK
+/* In embedded/local mode the archive is the primary destination on the
+ * local server.  It must remain enabled independently of the legacy
+ * cloud_upload policy bit: that bit describes the optional remote cloud
+ * copy, while the local file store is what makes event clips available to
+ * the Mac service. */
+static bool upload_delivery_enabled(unsigned s) {
+#if VAVA_EMBEDDED
+    if (embedded && embedded->archive) return true;
+#endif
+    return policies[s].cloud_upload;
+}
+#endif
 static bool is_viewer(const struct client *c) {
     return c->kind==STREAM || c->kind==AUDIO || c->kind==TALK || (c->kind==RTSP && c->rtsp.demand);
 }
@@ -221,7 +267,9 @@ static uint64_t unix_ms(void) {
     if (clock_gettime(CLOCK_REALTIME,&ts)) abort();
     return (uint64_t)ts.tv_sec*1000+(uint64_t)ts.tv_nsec/1000000;
 }
+#if !VAVA_EMBEDDED
 static void signal_stop(int sig) { (void)sig; stopping=1; }
+#endif
 static void set_error(int slot, const char *error) {
     if (slot>=0 && slot<4) snprintf(cameras[slot].error,sizeof(cameras[slot].error),"%s",error);
 }
@@ -252,7 +300,7 @@ static void close_client(int i) {
                 int media=cam->link[MEDIA];
                 if (media>=0 && clients[media].camera_generation==cam->generation) close_client(media);
             }
-            if (c->kind==ALIVE) cam->sleep_seen=false;
+            if (c->kind==ALIVE) { cam->sleep_seen=false; cam->power.alive_at=0; }
             if (c->kind==MEDIA) {
                 for (int j=0;j<MAX_CLIENTS;++j)
                     if (clients[j].fd>=0 && is_viewer(&clients[j]) && clients[j].slot==c->slot) {
@@ -361,26 +409,41 @@ static void emit_event(unsigned kind, int slot, uint32_t result, uint32_t type, 
 #endif
 static bool persist_stage(int s, uint8_t stage) {
     uint8_t previous=registry[s].stage; registry[s].stage=stage;
+#if VAVA_EMBEDDED
+    /* Always publish a matching policy before the first durable registration.
+     * Files without a registry are ignored after interrupted enrollment. */
+    if (previous<2 && stage>=2 && policy_save(state_dir,registry,policies)) {
+        registry[s].stage=previous; set_error(s,"policy_write_failed"); return false;
+    }
+#endif
     if (registry_save(state_dir,registry)) {
         registry[s].stage=previous; set_error(s,"registry_write_failed"); return false;
     }
     if (stage!=previous) emit_event(MVE_PAIR_STAGE,s,stage,0,0,"registry_saved");
 #if MYVAVA_SDK
-    if(stage==3){upload_policy(uploader,(unsigned)s,registry[s].serial,policies[s].cloud_upload);nas_policy(nas,(unsigned)s,registry[s].serial,policies[s].nas_backup);}
-    if(stage!=previous)(void)pairing_change(stage==3?PAIR_COMPLETE:PAIR_CONFIRMING,s,registry[s].serial,
-        stage==3?"camera_confirmed":"formal_registration_durable",now_ms(),stage==3?0:30);
+    if(stage==3){upload_policy(uploader,(unsigned)s,registry[s].serial,upload_delivery_enabled((unsigned)s));nas_policy(nas,(unsigned)s,registry[s].serial,policies[s].nas_backup);}
+    /* A late first report can finish a durable stage-2 registration without
+     * consuming a newer window opened for a different camera. */
+    if (stage!=previous && (!local_pairing || stage==2 || pairing_at(PAIR_CONFIRMING,s) ||
+                            pairing_at(PAIR_INTERRUPTED,s)))
+        (void)pairing_change(stage==3?PAIR_COMPLETE:PAIR_CONFIRMING,s,registry[s].serial,
+            stage==3?"camera_confirmed":"formal_registration_durable",now_ms(),stage==3?0:30);
 #endif
     return true;
 }
 static void lookup_mac(uint32_t peer, char out[18]) {
     out[0]=0;
-    FILE *f=fopen(neighbor_file,"r");
+#ifdef __APPLE__
+    if (!neighbor_file) { darwin_lookup_mac(peer,out); return; }
+#endif
+    FILE *f=fopen(neighbor_file?neighbor_file:"/proc/net/arp","r");
     if (!f) return;
     char line[512],ip[64],mac[64],mask[64],dev[64]; unsigned type,flags;
     while (fgets(line,sizeof(line),f)) {
         struct in_addr a;
         if (sscanf(line,"%63s %x %x %63s %63s %63s",ip,&type,&flags,mac,mask,dev)==6 &&
-            inet_pton(AF_INET,ip,&a)==1 && a.s_addr==peer && (flags&2) && registry_mac(mac)) {
+            inet_pton(AF_INET,ip,&a)==1 && a.s_addr==peer && (flags&2) && registry_mac(mac) &&
+            strchr("02468ace",mac[1])) {
             /* Overlapping interfaces may expose the same IP with different MACs. */
             if (out[0] && strcmp(out,mac)) { out[0]=0; break; }
             memcpy(out,mac,18);
@@ -450,7 +513,25 @@ static bool live_start(int s) {
     uint8_t payload[116]={0}; vava_put32(payload,1);
     if (!send_command(i,102,NULL) || !send_command(i,20,payload)) return false;
     cam->live_requested=true;
+#if MYVAVA_SDK
+    struct remote_view *view=&remote_view[s];
+    if(view->lease.id && (!view->generation || view->generation==cam->generation) &&
+       (!view->lease.source1080 || view->source_ready)) {
+        view->generation=cam->generation;
+        view->retry_at=now_ms()+LIVE_KEY_WAIT_MS;
+    }
+#endif
     return true;
+}
+static void resume_live(int s) {
+    struct camera *cam=&cameras[s];
+#if MYVAVA_SDK
+    /* The lease has its own first ready tick, including a generation guard
+     * and any required 1080p negotiation. Local clients may also need video. */
+    if(remote_view[s].lease.id && watchers(s)==1 && !cam->manual_live &&
+       !(cam->recording.active && cam->recording.manual)) return;
+#endif
+    if(cam->live_requested || watchers(s)) (void)live_start(s);
 }
 static bool wake_start(int s) {
     struct camera *cam=&cameras[s];
@@ -479,17 +560,47 @@ static void remote_media_tick(void) {
         if(lease->id&&(lease->id==remote_view[s].blocked||!registry[s].serial[0]||strcmp(lease->serial,registry[s].serial)||!camera_enabled(s)||cam->sleep_until))lease->id=0;
         if(lease->id!=remote_view[s].lease.id){bool before=remote_view[s].lease.id!=0;remote_view[s].lease=*lease;
             if(lease->id&&lease->id!=remote_view[s].seen_id){remote_view[s].seen_id=lease->id;remote_view[s].generation=0;}
-            remote_view[s].last_key=0;remote_view[s].speaking=false;
+            remote_view[s].retry_at=0;remote_view[s].key_retries=0;remote_view[s].has_video=false;
+            remote_view[s].speaking=false;remote_view[s].source_operation=0;remote_view[s].source_ready=false;remote_view[s].source_deadline=0;
             if(!lease->id&&before)release_demand(s);
         }
         if(!lease->id)continue;
-        bool already=cam->live_requested;cam->live_requested=true;
+        /* A subscriber can open or release talk within the same shared view. */
+        remote_view[s].lease=*lease;
+        cam->live_requested=true;
         if(!wake_start(s))continue;
-        if(cam->control_ready&&(!already||!remote_view[s].last_key||now-remote_view[s].last_key>=2000)){
-            if(!already)(void)live_start(s);else {uint8_t p[116]={0};vava_put32(p,1);(void)send_command(cam->link[CONTROL],20,p);}
-            remote_view[s].last_key=now;
+        /* Shared sources are fixed at 1080P; downstream profiles never write
+         * camera preferences. Do not repeat an uncertain write in this lease. */
+        if(lease->source1080&&!remote_view[s].source_ready){
+            if(!cam->control_ready||!cam->first_seen)continue;
+            const struct setting_report *r=&cam->settings.reports[0];
+            const struct setting_operation *known=&cam->settings.operations[SETTING_QUALITY];
+            bool known_current=known->id&&known->generation==cam->generation;
+            bool source_is_1080=known_current?known->phase==SET_ECHO&&known->value==0:r->seen&&r->generation==cam->generation&&r->values[7]==0;
+            if(!remote_view[s].source_operation&&source_is_1080)remote_view[s].source_ready=true;
+            else if(!remote_view[s].source_operation){
+                if(cam->settings.active||recorder_state((unsigned)s).active||recorder_state((unsigned)s).finishing||watchers(s)>1)continue;
+                if(setting_sequence==UINT32_MAX){remote_view[s].blocked=lease->id;continue;}
+                uint32_t id=++setting_sequence;settings_begin(&cam->settings,SETTING_QUALITY,0,0,id,(unsigned)s,cam->generation,now,clients[cam->link[CONTROL]].tx_enqueued+128);
+                remote_view[s].source_operation=id;remote_view[s].source_deadline=now+15000;
+                if(!send_command(cam->link[CONTROL],settings_command(SETTING_QUALITY),cam->settings.operations[SETTING_QUALITY].payload))remote_view[s].blocked=lease->id;
+                continue;
+            }else{const struct setting_operation *op=&cam->settings.operations[SETTING_QUALITY];
+                if(op->id==remote_view[s].source_operation&&op->generation==cam->generation&&op->phase==SET_ECHO)remote_view[s].source_ready=true;
+                else {if(now>=remote_view[s].source_deadline||(!cam->settings.active&&op->phase!=SET_QUEUED&&op->phase!=SET_SENT))remote_view[s].blocked=lease->id;continue;}
+            }
         }
-        if(!remote_view[s].generation&&cam->control_ready)remote_view[s].generation=cam->generation;
+        struct remote_view *view=&remote_view[s];
+        if(!cam->control_ready)continue;
+        if(!view->retry_at){
+            if(!live_start(s))continue;
+        }else if(now>=view->retry_at && view->key_retries<LIVE_KEY_RETRIES){
+            /* One recovery budget per video gap. Never restart the camera's
+             * media worker (500) or repeat live start while waiting for IDR. */
+            uint8_t p[116]={0};vava_put32(p,1);
+            ++view->key_retries;view->retry_at=now+LIVE_KEY_WAIT_MS;
+            (void)send_command(cam->link[CONTROL],20,p);
+        }
         bool local_talk=false;for(int j=0;j<MAX_CLIENTS;++j)if(clients[j].fd>=0&&clients[j].kind==TALK&&clients[j].slot==s)local_talk=true;
         bool capable=lease->talk&&!local_talk&&cam->control_ready&&cam->link[MEDIA]>=0&&cam->first_seen&&cam->first[1]==3&&vava_u32(cam->first+28)==8000&&cam->generation==remote_view[s].generation;
         if(capable&&!remote_view[s].speaking){uint8_t header[24];vava_talk_header(header,0,0,unix_ms());remote_view[s].speaking=queue(cam->link[MEDIA],header,sizeof(header));}
@@ -519,7 +630,7 @@ static bool record_start(int s, bool pir) {
     unsigned stream=pir?0:1; uint64_t id;
     const uint8_t *target=NULL,*nas_destination=NULL;
 #if MYVAVA_SDK
-    if (pir && policies[s].cloud_upload) target=upload_target(uploader);
+    if (pir && upload_delivery_enabled((unsigned)s)) target=upload_target(uploader);
     uint8_t nas_hash[32];
     if (pir && policies[s].nas_backup && nas_target(nas,nas_hash)) nas_destination=nas_hash;
 #endif
@@ -595,7 +706,7 @@ static void arm_tick(int s, uint64_t now) {
     if (cam->settings.active) { cam->arm.delivery="setting_in_progress"; return; }
     if (!cam->arm.pending) return;
     if (cam->arm.attempts>=3 || (cam->arm.deadline && now>=cam->arm.deadline)) {
-        cam->arm.delivery="retry_exhausted"; return;
+        cam->arm.pending=false; cam->arm.delivery="retry_exhausted"; return;
     }
     if (cam->sleep_until || now<cam->arm.next_try) { cam->arm.delivery="waiting_transition"; return; }
     if (!cam->arm.rate_since || now-cam->arm.rate_since>=60000) {
@@ -609,7 +720,7 @@ static void arm_tick(int s, uint64_t now) {
         return;
     }
     if (!cam->arm.deadline) cam->arm.deadline=now+30000;
-    if (setting_sequence==UINT32_MAX) { cam->arm.delivery="operation_id_exhausted"; return; }
+    if (setting_sequence==UINT32_MAX) { cam->arm.pending=false; cam->arm.delivery="operation_id_exhausted"; return; }
     int c=cam->link[CONTROL]; uint32_t id=++setting_sequence;
     settings_begin(&cam->settings,SETTING_PIR_LEVEL,target,target,id,(unsigned)s,cam->generation,now,
                    clients[c].tx_enqueued+128);
@@ -809,6 +920,7 @@ static bool policy_admin(int i, int s, unsigned count, char **w) {
         mutation=memcmp(&next,&policies[s],sizeof(next))!=0;
     } else if (!strcmp(cmd,"arm") && (count==3 || count==4)) {
         if (!strcmp(w[2],"retry") && count==3) {
+            if (!next.managed) { fail_admin(i,"managed_policy_required"); return true; }
             cam->arm.initialized=false; arm_tick(s,now_ms()); mutation=false;
         } else {
             next.managed=strcmp(w[2],"diagnostic")!=0;
@@ -859,7 +971,7 @@ static bool policy_admin(int i, int s, unsigned count, char **w) {
         if (policy_save(state_dir,registry,saved)) { fail_admin(i,"policy_write_failed"); return true; }
         policies[s]=next;
 #if MYVAVA_SDK
-        upload_policy(uploader,(unsigned)s,registry[s].serial,next.cloud_upload);
+        upload_policy(uploader,(unsigned)s,registry[s].serial,upload_delivery_enabled((unsigned)s));
         nas_policy(nas,(unsigned)s,registry[s].serial,next.nas_backup);
 #endif
         if (!next.enabled) { record_end(s,"camera_disabled"); cam->manual_live=false; cam->live_requested=false; drop_streams(s); }
@@ -871,56 +983,138 @@ static bool policy_admin(int i, int s, unsigned count, char **w) {
     return true;
 }
 
+/* Only decoded enrollment requests (400, 1) belong in the local wizard.
+ * A stale connection from an earlier window must not affect a new one. */
+static void reject_pair_packet(int i, enum pair_diagnostic reason) {
+#if MYVAVA_SDK
+    if (local_pairing && (!clients[i].guest.operation || clients[i].guest.operation==pairing_id()))
+        pairing_rejected(reason,now_ms());
+#else
+    (void)reason;
+#endif
+    close_client(i);
+}
 static void control_packet(int i, const uint8_t packet[128]) {
     struct client *c=&clients[i]; const uint8_t *p=packet+12;
     uint32_t cmd; char serial[32]; uint8_t payload[116]={0};
     if (!vava_decode(packet,&cmd)) { set_error(c->slot,"invalid_control_crc_or_magic"); close_client(i); return; }
-    if (!c->mac[0]) lookup_mac(c->peer,c->mac);
+#if MYVAVA_SDK
+    if (c->guest.ticket[0] && cmd!=400) { close_client(i); return; }
+    if ((cmd==400 && review_pairing) || (local_pairing && (cmd==400 || cmd==1))) c->mac[0]=0;
+#endif
+    if (!c->mac[0] || (cmd==400 && pair_camera_mac[0])) lookup_mac(c->peer,c->mac);
     if (cmd==400) {
-        if ((c->slot>=0 && c->phase!=400 && c->phase!=402) || now_ms()>=pair_until || !password[0] ||
-            !vava_guest_valid(p) || !vava_serial(p+40,serial) || (!c->mac[0] && !lab_ip)) {
-            close_client(i); return;
+        bool can_receive=local_pairing || password[0]!=0;
+#if MYVAVA_SDK
+        can_receive=can_receive || identify_only;
+#endif
+        if ((c->slot>=0 && c->phase!=400 && c->phase!=402) || now_ms()>=pair_until || !can_receive) {
+            reject_pair_packet(i,PAIR_REQUEST_REJECTED); return;
+        }
+        if (!vava_guest_valid(p) || !vava_serial(p+40,serial)) {
+            reject_pair_packet(i,PAIR_INVALID_REQUEST); return;
+        }
+        if (!c->mac[0] && !lab_ip) { reject_pair_packet(i,PAIR_MAC_UNAVAILABLE); return; }
+        if (pair_camera_mac[0] && strcmp(c->mac,pair_camera_mac)) {
+            reject_pair_packet(i,PAIR_IDENTITY_CONFLICT); return;
         }
 #if MYVAVA_SDK
-        if(!pairing_accepts(serial)){close_client(i);return;}
+        if(!pairing_accepts(serial)){reject_pair_packet(i,PAIR_REQUEST_REJECTED);return;}
 #endif
         int s=serial_slot(serial);
-        if (c->slot>=0 && c->slot!=s) { close_client(i); return; }
-        if (s>=0 && (!peer_allowed(s,c) || registry[s].stage==3)) { close_client(i); return; }
+        if ((c->slot>=0 && c->slot!=s) ||
+            (s>=0 && (!peer_allowed(s,c) || (registry[s].stage==3 && !local_pairing)))) {
+            reject_pair_packet(i,PAIR_IDENTITY_CONFLICT); return;
+        }
+        /* A returning L5 keeps its slot, recordings and settings. Do not cut
+         * short a live session or recording to change the network. */
+        if (s>=0 && registry[s].stage==3 && quality_blocked(s)) { reject_pair_packet(i,PAIR_CAMERA_BUSY); return; }
+#if MYVAVA_SDK
+        if (review_pairing) {
+            /* A repeated request is eligible only after this exact connection
+             * has been approved, or when the local operator approves it now. */
+            if (!c->mac[0] || !strchr("02468ace",c->mac[1]) ||
+                (c->guest.serial[0] && (c->guest.operation!=pairing_id() ||
+                 strcmp(serial,c->guest.serial) || strcmp(c->mac,c->guest.mac)))) {
+                close_client(i); return;
+            }
+            if (!c->guest.serial[0]) {
+                uint64_t ticket;
+                if (!random_bytes(&ticket,sizeof(ticket))) { close_client(i); return; }
+                c->guest.operation=pairing_id();
+                snprintf(c->guest.ticket,sizeof(c->guest.ticket),"%016" PRIx64,ticket);
+                memcpy(c->guest.serial,serial,32);
+                memcpy(c->guest.mac,c->mac,18);
+            }
+            if (c->guest.ticket[0]) {
+                memcpy(c->guest.packet,packet,128);
+                return;
+            }
+            if (identify_only) { close_client(i);return; }
+        }
+#endif
         if (s<0) {
             for (s=0;s<4 && registry[s].stage;++s) {}
-            if (s==4) { close_client(i); return; }
+            if (s==4) { reject_pair_packet(i,PAIR_SLOTS_FULL); return; }
             for (int k=0;k<4;++k) if (registry[k].stage && c->mac[0] && !strcmp(registry[k].mac,c->mac)) {
-                close_client(i); return;
+                reject_pair_packet(i,PAIR_IDENTITY_CONFLICT); return;
             }
             registry[s].stage=1; memcpy(registry[s].serial,serial,32); memcpy(registry[s].mac,c->mac,18);
         }
         cameras[s].offer_until=pair_until; c->slot=s; c->phase=400;
 #if MYVAVA_SDK
         cameras[s].offer_until=now_ms()+30000;
-        if(!pairing_change(PAIR_CREDENTIALS,s,serial,"network_credentials_offered",now_ms(),30)){
-            pair_until=0;platform_pair_close(now_ms());close_client(i);return;
+        c->guest.operation=pairing_id();
+        if(!pairing_offer(s,serial,local_pairing,registry[s].stage==3,now_ms())){
+            pair_until=0;platform_pair_close(now_ms());reject_pair_packet(i,PAIR_REQUEST_REJECTED);return;
         }
 #endif
         vava_put32(payload+4,(uint32_t)s);
-        memcpy(payload+8,ssid,strlen(ssid)); memcpy(payload+40,password,strlen(password));
+        if (!local_pairing) {
+            memcpy(payload+8,ssid,strlen(ssid)); memcpy(payload+40,password,strlen(password));
+        }
         (void)send_command(i,401,payload); return;
     }
     if (cmd==402) {
         if (c->phase!=400) { close_client(i); return; }
 #if MYVAVA_SDK
+        if (c->guest.operation!=pairing_id() || !pairing_at(PAIR_CREDENTIALS,c->slot)) { close_client(i); return; }
         cameras[c->slot].offer_until=now_ms()+30000;pair_until=0;platform_pair_close(now_ms());
-        (void)pairing_change(PAIR_FORMAL,c->slot,registry[c->slot].serial,"temporary_network_acknowledged",now_ms(),30);
+        (void)pairing_change(PAIR_FORMAL,c->slot,registry[c->slot].serial,
+            local_pairing?"camera_slot_acknowledged":"temporary_network_acknowledged",now_ms(),30);
 #endif
         c->phase=402; return;
     }
     if (cmd==1) {
         uint32_t slot=vava_u32(p);
-        if (slot>=4 || !vava_serial(p+4,serial) || strcmp(serial,registry[slot].serial) ||
-            !peer_allowed((int)slot,c) || (registry[slot].stage==1 && now_ms()>=cameras[slot].offer_until) ||
-            registry[slot].stage==0 || (c->slot>=0 && c->slot!=(int)slot)) { close_client(i); return; }
+        if (slot>=4 || !vava_serial(p+4,serial)) { reject_pair_packet(i,PAIR_INVALID_REQUEST); return; }
+        if (!c->mac[0] && !lab_ip) { reject_pair_packet(i,PAIR_MAC_UNAVAILABLE); return; }
+        if (!registry[slot].stage || (registry[slot].stage==1 && now_ms()>=cameras[slot].offer_until)) {
+            reject_pair_packet(i,PAIR_OFFER_EXPIRED); return;
+        }
+        if (strcmp(serial,registry[slot].serial) || !peer_allowed((int)slot,c) ||
+            (c->slot>=0 && c->slot!=(int)slot)) { reject_pair_packet(i,PAIR_IDENTITY_CONFLICT); return; }
+#if MYVAVA_SDK
+        if (local_pairing) {
+            /* L5 can reconnect so quickly that its second TCP connection
+             * becomes readable before 402 on the first one. Require a fresh
+             * offer for this identity, not a particular accept() order. */
+            if (!pairing_accepts(serial) || now_ms()>=cameras[slot].offer_until ||
+                (c->slot>=0 && c->guest.operation!=pairing_id()) ||
+                (!pairing_at(PAIR_CREDENTIALS,(int)slot) && !pairing_at(PAIR_FORMAL,(int)slot))) {
+                reject_pair_packet(i,PAIR_OFFER_EXPIRED); return;
+            }
+            if (registry[slot].stage==3 && quality_blocked((int)slot)) {
+                reject_pair_packet(i,PAIR_CAMERA_BUSY); return;
+            }
+            c->guest.operation=pairing_id();
+            pair_until=0;
+            if (registry[slot].stage>=2 && !pairing_change(PAIR_CONFIRMING,(int)slot,serial,
+                        "camera_slot_confirming",now_ms(),30)) { reject_pair_packet(i,PAIR_REQUEST_REJECTED); return; }
+        }
+#endif
         /* Save intent before sending success: the camera persists before ACK 3. */
-        if (registry[slot].stage<2 && !persist_stage((int)slot,2)) { close_client(i); return; }
+        if (registry[slot].stage<2 && !persist_stage((int)slot,2)) { reject_pair_packet(i,PAIR_REQUEST_REJECTED); return; }
         attach_link(i,(int)slot); c->phase=2;
         uint32_t number;
         if (!random_bytes(&number,sizeof(number))) { close_client(i); return; }
@@ -930,6 +1124,11 @@ static void control_packet(int i, const uint8_t packet[128]) {
     if (cmd==3) {
         if (c->slot<0 || (c->phase!=2 && c->phase!=3) ||
             (registry[c->slot].stage!=3 && !persist_stage(c->slot,3))) { close_client(i); return; }
+#if MYVAVA_SDK
+        if (local_pairing && c->phase==2 && c->guest.operation==pairing_id() &&
+            pairing_at(PAIR_CONFIRMING,c->slot))
+            (void)pairing_change(PAIR_COMPLETE,c->slot,registry[c->slot].serial,"camera_confirmed",now_ms(),0);
+#endif
         c->phase=3; return;
     }
     if (cmd==5) {
@@ -941,15 +1140,18 @@ static void control_packet(int i, const uint8_t packet[128]) {
         if (registry[s].stage==2 && !persist_stage(s,3)) { close_client(i); return; }
         if (cameras[s].link[CONTROL]!=i) attach_link(i,s);
         struct camera *cam=&cameras[s];
+        bool resumed=!cam->control_ready;
         memcpy(cam->first,p,116); cam->control_ready=true; cam->first_seen=true; cam->sleep_seen=false;
         cam->wake_until=0; cam->manual_wake=false; cam->sleep_close_at=0; cam->sleep_until=0;
         cam->first_at=now_ms(); c->phase=5;
+        camera_report(&cam->power,cam->first_at);
         media_control_ready(s);
         settings_observe(&cam->settings,cmd,p,cam->generation,cam->first_at);
         if (!send_clock(i,6)) { close_client(i); return; }
-        if (cam->live_requested || watchers(s)) (void)live_start(s);
+        if (resumed) resume_live(s);
         if (cam->recording.active && cam->recording.manual) cam->recording.generation=cam->generation;
-        if (p[19] && cam->recording.consumed_pir_generation!=cam->generation) {
+        /* Ppcs_vava 0x44f760 accepts exactly 1. Preserve unknown values only in pir_raw. */
+        if (p[19]==1 && cam->recording.consumed_pir_generation!=cam->generation) {
             cam->recording.consumed_pir_generation=cam->generation;
             emit_event(MVE_PIR_WAKE,s,p[19],5,0,"first_connect_flag");
             if (policy_evaluate(&policies[s],time(NULL),clock_valid)) (void)record_start(s,true);
@@ -987,8 +1189,15 @@ static void control_packet(int i, const uint8_t packet[128]) {
     settings_observe(&cam->settings,cmd,p,cam->generation,now_ms());
     if (cmd==0) {
         memcpy(cam->heart,p,116); cam->heartbeat=now_ms(); cam->heartbeat_generation=cam->generation;
+        camera_report(&cam->power,cam->heartbeat);
+#if VAVA_EMBEDDED
+        if (clock_valid && registry[c->slot].stage==3)
+            battery_observe(&batteries[c->slot],p,unix_ms());
+        if (camera_low_notice(&cam->power,p[4],p[5]))
+            emit_event(MVE_CAMERA_LOW_BATTERY,c->slot,p[4],p[5],0,"battery_at_or_below_15_percent");
+#endif
         if (!send_clock(i,0)) { close_client(i); return; }
-        if (resumed && (cam->live_requested || watchers(c->slot))) (void)live_start(c->slot);
+        if (resumed) resume_live(c->slot);
         if (resumed && cam->recording.active && cam->recording.manual) cam->recording.generation=cam->generation;
     } else if (cmd==200) {
         /* Camera notification, not a control acknowledgement or recording state.
@@ -1034,12 +1243,15 @@ static void removal_tick(uint64_t now) {
             memcpy(registry,next,sizeof(next));
             for(int j=0;j<MAX_CLIENTS;++j)if(clients[j].fd>=0&&clients[j].slot==(int)s&&clients[j].kind!=DOWNLOAD)close_client(j);
             memset(cam,0,sizeof(*cam));for(unsigned k=0;k<3;++k)cam->link[k]=-1;
+#if VAVA_EMBEDDED
+            memset(&batteries[s],0,sizeof(batteries[s]));
+#endif
             memset(&profiles[s],0,sizeof(profiles[s]));memset(&preferences[s],0,sizeof(preferences[s]));policy_default(&policies[s]);
             if(!diagnostic_defaults)policy_daily_default(&policies[s]);
             upload_policy(uploader,s,"",false);nas_policy(nas,s,"",false);
         }
         if(profile_save(state_dir,registry,profiles)||desired_save(state_dir,registry,preferences)||policy_save(state_dir,registry,policies))return;
-        (void)removal_change(REMOVE_COMPLETE,removal_operator_confirmed()?"operator_confirmed_factory_reset":"reset_and_unpair_echoes_observed",now);return;
+        (void)removal_change(REMOVE_COMPLETE,removal_local_only()?"local_registration_forgotten":removal_operator_confirmed()?"operator_confirmed_factory_reset":"reset_and_unpair_echoes_observed",now);return;
     }
     if(!registry[s].stage||strcmp(registry[s].serial,removal_serial())){(void)removal_change(REMOVE_UNKNOWN,"camera_identity_changed",now);return;}
     if(now>=removal_deadline()){
@@ -1142,11 +1354,15 @@ static void media_frame(int i) {
         }
         return;
     }
-    ++cam->frames; cam->video_at=now_ms();
+    ++cam->frames;
     unsigned vst=c->header.stream;
     if(!h264_valid(c->body,n)) {
         cam->video[vst].need_key=true;++cam->video[vst].rejected;
         set_error(c->slot,"corrupt_h264_dropped");
+#if MYVAVA_SDK
+        /* Stream 1 loss and corruption use the same lease retry budget. */
+        if(vst==1 && remote_view[c->slot].lease.id)return;
+#endif
         if(cam->control_ready&&now_ms()-cam->video[vst].key_requested>=1000){
             uint8_t p[116]={0};vava_put32(p,1);(void)send_command(cam->link[CONTROL],20,p);
             cam->video[vst].key_requested=now_ms();
@@ -1159,21 +1375,33 @@ static void media_frame(int i) {
         cam->video[vst].need_key=false;
         if(!strcmp(cam->error,"corrupt_h264_dropped"))cam->error[0]=0;
     }
-    cam->video[vst].at=now_ms();
+    cam->video_at=cam->video[vst].at=now_ms();
+    if (idr && (!strcmp(cam->error,"media_control_timeout") ||
+        (vst==1 && !strcmp(cam->error,"video_start_or_stall_timeout")))) cam->error[0]=0;
 #if MYVAVA_SDK
-    bool remote_valid=true;
-    if(c->header.stream==1&&remote_view[c->slot].lease.framing==2){
+    struct remote_view *view=&remote_view[c->slot];
+    bool remote_valid=true,valid_slice=false;
+    if(c->header.stream==1&&view->lease.id){
         bool key,changed;struct h264_config *cfg=&cam->live_codec;
         if(cam->parameters[1].sps_len)(void)h264_config_frame(cfg,cam->parameters[1].sps,cam->parameters[1].sps_len,&key,&changed);
         if(cam->parameters[1].pps_len)(void)h264_config_frame(cfg,cam->parameters[1].pps,cam->parameters[1].pps_len,&key,&changed);
-        remote_valid=h264_config_frame(cfg,c->body,n,&key,&changed)==1&&key==idr;
+        valid_slice=h264_config_frame(cfg,c->body,n,&key,&changed)==1&&key==idr;
+        if(view->lease.framing==2)remote_valid=valid_slice;
+        if(view->lease.source1080)remote_valid=remote_valid&&view->source_ready&&cfg->width==1920&&cfg->height==1080;
     }
-    if(c->header.stream==1&&c->camera_generation==cam->generation&&remote_valid){
-        bool framed=remote_view[c->slot].lease.framing==2;
+    if(c->header.stream==1&&view->lease.id&&c->camera_generation==cam->generation&&remote_valid){
+        bool framed=view->lease.framing==2;
         const uint8_t *sps=framed?cam->live_codec.active_sps:cam->parameters[1].sps;
         const uint8_t *pps=framed?cam->live_codec.active_pps:cam->parameters[1].pps;
         size_t ns=framed?cam->live_codec.sps_size:cam->parameters[1].sps_len,np=framed?cam->live_codec.pps_size:cam->parameters[1].pps_len;
-        mvm_client_frame_epoch(remote_media,(unsigned)c->slot,remote_view[c->slot].lease.id,cam->generation,cam->live_codec.epoch?cam->live_codec.epoch:1,false,idr,c->header.timestamp,c->body,n,
+        /* Parameter sets alone, audio, PIR video and dependent frames before
+         * the first usable IDR do not prove this live source recovered. */
+        if(valid_slice && view->generation==cam->generation && view->retry_at &&
+           (view->has_video || (idr && ns && np))){
+            view->has_video=true;view->key_retries=0;
+            view->retry_at=now_ms()+LIVE_KEY_WAIT_MS;
+        }
+        mvm_client_frame_epoch(remote_media,(unsigned)c->slot,view->lease.id,cam->generation,cam->live_codec.epoch?cam->live_codec.epoch:1,false,idr,c->header.timestamp,c->body,n,
             idr?sps:NULL,idr?ns:0,idr?pps:NULL,idr?np:0);
     }
 #endif
@@ -1250,7 +1478,10 @@ static void feed_alive(int i, const uint8_t *data, size_t n) {
         if (b!=(uint8_t)"sleep"[c->used]) { set_error(c->slot,"unexpected_alive_payload"); close_client(i); return; }
         if (!c->used) c->partial_since=now_ms();
         if (++c->used==5) {
-            cameras[c->slot].sleep_seen=true;
+            struct camera *cam=&cameras[c->slot];
+            cam->sleep_seen=true;
+            cam->power.alive_at=now_ms();
+            camera_report(&cam->power,cam->power.alive_at);
             c->used=0; c->partial_since=0;
         }
     }
@@ -1294,6 +1525,33 @@ static void identity_text(const uint8_t *field, char out[18]) {
     if (!n || n==16 || field[n]) { memcpy(out,"null",5); return; }
     out[0]='"'; memcpy(out+1,field,n); out[n+1]='"'; out[n+2]=0;
 }
+#if VAVA_EMBEDDED
+static void charge_status(int i,uint8_t percent,uint8_t supply,uint32_t voltage) {
+    int estimate=battery_charge_percent(percent,supply,voltage);
+    if (estimate<0) (void)reply(i,",\"charge_percent\":null");
+    else (void)reply(i,",\"charge_percent\":%d",estimate);
+}
+static void battery_status(int i,int slot) {
+    const uint8_t *p=cameras[slot].heart;
+    charge_status(i,p[4],p[5],vava_u32(p+8));
+    (void)reply(i,",\"battery_samples\":[");
+    for (unsigned j=0;j<BATTERY_SAMPLES;++j) {
+        const struct battery_sample *b=&batteries[slot].samples[j];
+        if (!b->at_ms) break;
+        (void)reply(i,"%s{\"at_ms\":%" PRIu64 ",\"percent\":%u,\"power_raw\":%u",
+                    j?",":"",b->at_ms,b->percent,b->supply);
+        charge_status(i,b->percent,b->supply,b->has_measurements?b->voltage:0);
+        if (b->has_measurements) {
+            int64_t temperature=b->temperature;
+            if (temperature>INT32_MAX) temperature-=INT64_C(4294967296);
+            (void)reply(i,",\"voltage_raw\":%" PRIu32 ",\"temperature_raw\":%" PRId64 ",\"ele_raw\":%" PRIu32,
+                        b->voltage,temperature,b->ele);
+        }
+        (void)reply(i,"}");
+    }
+    (void)reply(i,"]");
+}
+#endif
 static void status(int i) {
     uint64_t now=now_ms();
     size_t queued=0,media_allocated=0; unsigned connections=0;
@@ -1311,13 +1569,13 @@ static void status(int i) {
 #endif
     (void)reply(i,"{\"ok\":true,\"version\":\"0.10.0\",\"hardware_verified\":false,"
         "\"uptime_seconds\":%" PRIu64 ",\"unix_seconds\":%" PRIu64 ",\"clock_valid\":%s,"
-        "\"network\":{\"camera_bind\":\"%s\",\"ssid\":\"%s\"},"
+        "\"network\":{\"camera_bind\":\"%s\",\"ssid\":\"%s\",\"local_pairing\":%s},"
         "\"storage\":{\"bytes\":%" PRIu64 ",\"quota_bytes\":%" PRIu64 ",\"queued_bytes\":%zu,\"records\":%u,\"active\":%u,\"encrypted\":%s,\"key_id\":\"%s\",\"available\":%s,\"generation\":%" PRIu64 ",\"error\":\"%s\"},"
         "\"ports\":[%u,%u,%u],\"pair_window_ms\":%" PRIu64 ",\"ap_managed\":%s,\"ap_state\":\"%s\","
         "\"rtsp\":{\"enabled\":%s,\"bind\":\"%s\",\"port\":%u,\"authentication\":%s},"
         "\"http\":{\"enabled\":%s,\"port\":%u,\"bind\":\"%s\",\"authentication\":%s},"
         "\"resources\":{\"clients\":%u,\"tx_allocated\":%zu,\"media_allocated\":%zu},\"pairing\":%s,\"removal\":%s,\"devices\":[",
-        (now-started_at)/1000,unix_ms()/1000,clock_valid?"true":"false",bind_ip,network_name,
+        (now-started_at)/1000,unix_ms()/1000,clock_valid?"true":"false",bind_ip,network_name,local_pairing?"true":"false",
         storage.bytes,storage.quota,storage.queued,storage.records,storage.active,recorder_encrypted()?"true":"false",recorder_key_id(),storage.available?"true":"false",storage.generation,storage.error,
         ports[0],ports[1],ports[2],pair_until>now ? pair_until-now : 0,
         platform_managed()?"true":"false",platform_state(),
@@ -1329,10 +1587,14 @@ static void status(int i) {
         if (!registry[s].stage) continue;
         struct camera *cam=&cameras[s]; char ip[INET_ADDRSTRLEN];
         struct in_addr a={.s_addr=cam->peer}; inet_ntop(AF_INET,&a,ip,sizeof(ip));
+        bool current=cam->heartbeat && cam->control_ready && cam->heartbeat_generation==cam->generation &&
+                     now-cam->heartbeat<HEARTBEAT_FRESH_MS;
+        int low=current ? camera_battery_low(cam->heart[4],cam->heart[5]) : -1;
         (void)reply(i,"%s{\"slot\":%d,\"serial\":\"%s\",\"paired\":%s,\"state\":\"%s\","
             "\"ip\":\"%s\",\"association\":\"%s\",\"generation\":%" PRIu64 ","
             "\"connections\":[%s,%s,%s],\"viewers\":%u,\"live_requested\":%s,"
             "\"video_frames\":%" PRIu64 ",\"audio_frames\":%" PRIu64 ",\"media_bytes\":%" PRIu64 ","
+            "\"presence_age_ms\":%" PRId64 ",\"presence_stale\":%s,\"battery_low\":%s,"
             "\"heartbeat_age_ms\":%" PRId64 ",\"heartbeat_current\":%s,\"alive_age_ms\":%" PRId64 ",\"signal_raw\":%" PRId64 ",\"battery_raw\":%u,"
             "\"power_raw\":%u,\"pir_raw\":%u,\"control_ready\":%s,\"first_connect_current\":%s,"
             "\"first_connect_age_ms\":%" PRId64 ",\"last_reply_command\":%u,\"error\":\"%s\","
@@ -1343,9 +1605,11 @@ static void status(int i) {
             registry[s].mac[0] ? "neighbor_mac":"lab_unique_ip",cam->generation,
             cam->link[0]>=0 ? "true":"false",cam->link[1]>=0 ? "true":"false",cam->link[2]>=0 ? "true":"false",
             watchers(s),cam->live_requested ? "true":"false",cam->frames,cam->audio_frames,cam->bytes,
+            cam->power.last_report ? (int64_t)(now-cam->power.last_report) : -1,
+            camera_stale(cam->power.last_report,now) ? "true":"false",low<0 ? "null" : low ? "true":"false",
             cam->heartbeat ? (int64_t)(now-cam->heartbeat) : -1,
-            cam->heartbeat && cam->control_ready && cam->heartbeat_generation==cam->generation ? "true":"false",
-            cam->link[ALIVE]>=0 ? (int64_t)(now-clients[cam->link[ALIVE]].last_rx) : -1,
+            current ? "true":"false",
+            cam->power.alive_at ? (int64_t)(now-cam->power.alive_at) : -1,
             vava_u32(cam->heart)<=INT32_MAX ? (int64_t)vava_u32(cam->heart) : (int64_t)vava_u32(cam->heart)-INT64_C(4294967296),
             cam->heart[4],cam->heart[5],cam->first[19],cam->control_ready ? "true":"false",cam->first_seen ? "true":"false",
             cam->first_at ? (int64_t)(now-cam->first_at) : -1,
@@ -1359,6 +1623,9 @@ static void status(int i) {
                 cam->detection_result,cam->detection_type,now-cam->detection_at,cam->detection_generation,
                 cam->control_ready && cam->detection_generation==cam->generation ? "true":"false");
         } else (void)reply(i,"null");
+#if VAVA_EMBEDDED
+        battery_status(i,s);
+#endif
         char profile[320],firmware[18],hardware[18],mcu[18];
         if (!profile_json(&profiles[s],profile,sizeof(profile))) { close_client(i); return; }
         identity_text(cam->first+32,firmware); identity_text(cam->first+48,hardware); identity_text(cam->first+96,mcu);
@@ -1531,7 +1798,7 @@ static void admin_command(int i, char *line) {
             (void)reply(i,"{\"ok\":true,\"protocol\":\"myvava-control/1\",\"control\":true,"
                 "\"media\":true,\"media_lease_seconds\":null,\"live_time_limit_seconds\":null,\"media_idle_lease_ms\":2500,\"talk_playback_verified\":false,\"files\":true,\"file_download\":true,\"on_demand_exports\":true,\"at_rest_encryption\":%s,\"durable_events\":%s,\"cloud_upload\":%s,\"nas\":%s,"
                 "\"work_mode_owns_sensitivity\":true,\"plan_enable\":true,\"detection_box_control\":true,\"live_quality_switch\":true,\"quality_switch_requires_media_idle\":true,\"automatic_quality\":false,\"quality_policy_location\":\"viewer\","
-                "\"continuous_quality_switch\":%s,\"media_framing\":2,\"local_av_clips\":true,\"clip_format\":\"mpegts-h264-aac\",\"record_query\":true,\"record_query_all\":true,\"clip_detection_types\":true,\"record_preview\":true,\"record_info_details\":true,\"record_delete_errors\":true,\"record_page_size\":16,\"record_limit\":65536,\"archive_layout\":\"vava-idx/1\",\"camera_remove_factory_reset\":true,\"camera_restore_defaults\":true,\"record_cameras\":true,\"historic_record_identity\":true}\n",
+                "\"continuous_quality_switch\":%s,\"media_framing\":2,\"shared_source_1080\":true,\"local_av_clips\":true,\"clip_format\":\"mpegts-h264-aac\",\"record_timeline\":true,\"record_query\":true,\"record_query_all\":true,\"clip_detection_types\":true,\"record_preview\":true,\"record_info_details\":true,\"record_delete_errors\":true,\"record_page_size\":16,\"record_limit\":65536,\"archive_layout\":\"vava-idx/1\",\"camera_remove_factory_reset\":true,\"camera_restore_defaults\":true,\"record_cameras\":true,\"historic_record_identity\":true}\n",
 #if MYVAVA_SDK
                 recorder_encrypted()?"true":"false",myvava_events_status(event_spool).ready?"true":"false",uploader?"true":"false",nas?"true":"false",continuous_quality?"true":"false"
 #else
@@ -1543,11 +1810,15 @@ static void admin_command(int i, char *line) {
 #endif
     if (i==DIRECT_COMMAND) {
         if (!strcmp(cmd,"stream") || !strcmp(cmd,"audio") || !strcmp(cmd,"talk") ||
-            !strcmp(cmd,"snapshot") || !strcmp(cmd,"record-get") || !strcmp(cmd,"live") || !strcmp(cmd,"wake")) {
+            !strcmp(cmd,"snapshot") || !strcmp(cmd,"record-get") || !strcmp(cmd,"live")
+#if !VAVA_EMBEDDED
+            || !strcmp(cmd,"wake")
+#endif
+        ) {
             fail_admin(i,"use_sdk_media_or_file_channel"); return;
         }
         bool station_command=!strcmp(cmd,"status") || !strcmp(cmd,"list") || !strcmp(cmd,"clock-valid") ||
-            !strcmp(cmd,"storage-policy") || !strcmp(cmd,"storage-policy-set") || !strcmp(cmd,"storage-cleanup") || !strcmp(cmd,"upload-rate") || !strcmp(cmd,"nas-status") || !strcmp(cmd,"nas-config") || !strcmp(cmd,"nas-control") || !strcmp(cmd,"record-cameras") || !strcmp(cmd,"record-query-all") || !strcmp(cmd,"pair-open") || !strcmp(cmd,"pair-close");
+            !strcmp(cmd,"storage-policy") || !strcmp(cmd,"storage-policy-set") || !strcmp(cmd,"storage-cleanup") || !strcmp(cmd,"upload-rate") || !strcmp(cmd,"nas-status") || !strcmp(cmd,"nas-config") || !strcmp(cmd,"nas-control") || !strcmp(cmd,"record-cameras") || !strcmp(cmd,"record-query-all") || !strcmp(cmd,"record-timeline-all") || !strcmp(cmd,"pair-open") || !strcmp(cmd,"pair-close");
         if (!station_command && !expected_serial) { fail_admin(i,"camera_identity_required"); return; }
     }
     if (i!=DIRECT_COMMAND && clients[i].kind==HTTP && (!strcmp(cmd,"stream") || !strcmp(cmd,"audio") || !strcmp(cmd,"talk"))) {
@@ -1578,15 +1849,65 @@ static void admin_command(int i, char *line) {
         else (void)reply(i,"{\"ok\":true,\"removed_bytes\":%" PRIu64 "}\n",removed);
         return;
     }
-    if (!strcmp(cmd,"pair-open") && count==2) {
+    bool open_pair=!strcmp(cmd,"pair-open");
+    bool identify=false;
+#if MYVAVA_SDK
+    bool local_admin=i!=DIRECT_COMMAND && clients[i].kind==ADMIN;
+    identify=local_admin && !strcmp(cmd,"pair-identify");
+    bool review=identify || (local_admin && !strcmp(cmd,"pair-review"));
+    if (local_admin && ((!strcmp(cmd,"pair-candidates") && count==1) ||
+                        (!strcmp(cmd,"pair-approve") && count==2))) {
+        if (!review_pairing || !pairing_active() || now_ms()>=pair_until) {
+            fail_admin(i,"review_window_closed");return;
+        }
+        if (count==2 && identify_only) { fail_admin(i,"identify_only_window");return; }
+        bool comma=false;
+        if (count==1) (void)reply(i,"{\"ok\":true,\"candidates\":[");
+        for (int j=0;j<MAX_CLIENTS;++j) {
+            struct client *guest=&clients[j];
+            if (guest->fd<0 || guest->kind!=CONTROL || !guest->guest.ticket[0] ||
+                guest->guest.operation!=pairing_id() || !pairing_accepts(guest->guest.serial)) continue;
+            if (count==1) {
+                (void)reply(i,"%s{\"serial\":\"%s\",\"mac\":\"%s\",\"ticket\":\"%s\"}",
+                    comma?",":"",guest->guest.serial,guest->guest.mac,guest->guest.ticket);
+                comma=true;
+            } else if (!strcmp(words[1],guest->guest.ticket)) {
+                /* Re-run all checks including a fresh neighbor lookup on the
+                 * original socket. Never send a saved request to a new fd. */
+                guest->guest.ticket[0]=0;
+                control_packet(j,guest->guest.packet);
+                if (guest->fd<0 || guest->phase!=400) fail_admin(i,"candidate_changed_or_unavailable");
+                else (void)reply(i,"{\"ok\":true,\"offer_queued\":true}\n");
+                return;
+            }
+        }
+        if (count==1) (void)reply(i,"]}\n");
+        else fail_admin(i,"candidate_unavailable");
+        return;
+    }
+    open_pair=open_pair || review;
+#endif
+    if (open_pair && count==2) {
         unsigned seconds; uint32_t random;
         if (!parse_number(words[1],300,&seconds) || !seconds) { fail_admin(i,"window_must_be_1_to_300_seconds"); return; }
-        if (!password[0]) { fail_admin(i,"password_file_required"); return; }
+        if (!local_pairing && !password[0] && !identify) { fail_admin(i,"password_file_required"); return; }
 #if MYVAVA_SDK
         bool available=false;for(unsigned s=0;s<4;++s)if(!registry[s].stage)available=true;
-        if(!available){fail_admin(i,"camera_slots_full");return;}
+        if(!available && !local_pairing){fail_admin(i,"camera_slots_full");return;}
         if(pairing_active()){fail_admin(i,"pair_operation_active");return;}
         if(removal_active()||removal_phase()==REMOVE_UNKNOWN){fail_admin(i,"camera_removal_active_or_unconfirmed");return;}
+        if(local_pairing){
+            uint64_t now=now_ms();
+            if(!pairing_begin(seconds,now,unix_ms()) || !pairing_change(PAIR_WAITING,-1,NULL,"",now,seconds)){
+                fail_admin(i,"pair_operation_write_failed");return;
+            }
+            review_pairing=review;identify_only=identify;
+            pair_until=now+(uint64_t)seconds*1000;
+            (void)reply(i,"{\"ok\":true,\"operation_id\":\"%016" PRIx64 "\",\"local_pairing\":true,"
+                "\"ap_managed\":false,\"renewal_only\":%s,\"window_seconds\":%u}\n",
+                pairing_id(),available?"false":"true",seconds);
+            return;
+        }
 #endif
         char suffix[9],pair_name[32],pair_key[16];
         if (pairing_serial) { memcpy(suffix,pairing_serial+17,8); suffix[8]=0; }
@@ -1598,6 +1919,7 @@ static void admin_command(int i, char *line) {
         snprintf(pair_key,sizeof(pair_key),"va%.2s%.2s%.2s",suffix+6,suffix,suffix+4);
 #if MYVAVA_SDK
         if(!pairing_begin(seconds,now_ms(),unix_ms())){fail_admin(i,"pair_operation_write_failed");return;}
+        review_pairing=review;identify_only=identify;
 #endif
         if (platform_managed()) {
             if (!platform_pair_open(pair_name,pair_key,seconds,now_ms())) {
@@ -1616,8 +1938,24 @@ static void admin_command(int i, char *line) {
             "\"pair_password\":\"%s\",\"window_seconds\":%u}\n",
             operation_id,platform_managed()?"true":"false",platform_state(),pair_name,pair_key,seconds); return;
     }
-    if (!strcmp(cmd,"pair-close") && count==1) {
+    bool close_pair=!strcmp(cmd,"pair-close") && count==1;
 #if MYVAVA_SDK
+    if (local_admin && !strcmp(cmd,"pair-close") && count==2) {
+        char id[17];
+        snprintf(id,sizeof(id),"%016" PRIx64,pairing_id());
+        if (!review_pairing || !pairing_active() || strcmp(id,words[1])) {
+            fail_admin(i,"review_window_changed");return;
+        }
+        close_pair=true;
+    }
+#endif
+    if (close_pair) {
+#if MYVAVA_SDK
+        for (int j=0;j<MAX_CLIENTS;++j) {
+            const struct client *guest=&clients[j];
+            if (guest->guest.ticket[0] || (local_pairing && guest->kind==CONTROL &&
+                    (guest->phase==400 || guest->phase==402))) close_client(j);
+        }
         (void)pairing_change(PAIR_CANCELLED,-1,NULL,"operator_cancelled",now_ms(),0);
 #endif
         pair_until=0;
@@ -1639,7 +1977,29 @@ static void admin_command(int i, char *line) {
     }
     int s=(int)slot; struct camera *cam=&cameras[s];
     if (!strcmp(cmd,"forget") && count==2) {
-#if MYVAVA_SDK
+#if VAVA_EMBEDDED
+        if (!expected_serial) { fail_admin(i,"camera_identity_required"); return; }
+        if (registry[s].stage!=3) { fail_admin(i,"pairing_incomplete"); return; }
+        if (pairing_active()) { fail_admin(i,"pair_operation_active"); return; }
+        if (removal_active() || removal_phase()==REMOVE_UNKNOWN) {
+            fail_admin(i,"camera_removal_active_or_unconfirmed"); return;
+        }
+        if (recorder_state(slot).active || recorder_state(slot).finishing) {
+            fail_admin(i,"recording_must_finish_before_forget"); return;
+        }
+        if (watchers(s) || cam->live_requested || cam->settings.active || cam->wake_until ||
+            cam->sleep_until || (cam->config.pending && !cam->config.halted)) {
+            fail_admin(i,"camera_busy_stop_live_or_settings"); return;
+        }
+        if (!removal_forget(slot,registry[s].serial,unix_ms())) {
+            fail_admin(i,"removal_state_unavailable_or_unresolved"); return;
+        }
+        /* A restart may resume only the durable local commit. No reset, wake,
+         * or clear-pairing message is part of this operation. */
+        removal_tick(now_ms());
+        if (removal_phase()!=REMOVE_COMPLETE) { fail_admin(i,"local_commit_pending"); return; }
+        (void)reply(i,"{\"ok\":true,\"camera_reset_sent\":false,\"recordings_preserved\":true}\n"); return;
+#elif MYVAVA_SDK
         fail_admin(i,"factory_reset_required_use_remove");return;
 #else
         if (recorder_state(slot).active) { fail_admin(i,"recording_must_finish_before_forget"); return; }
@@ -1669,6 +2029,9 @@ static void admin_command(int i, char *line) {
         memset(&profiles[s],0,sizeof(profiles[s]));
         for (int j=0;j<MAX_CLIENTS;++j) if (clients[j].fd>=0 && clients[j].slot==s) close_client(j);
         memset(cam,0,sizeof(*cam)); for (int k=0;k<3;++k) cam->link[k]=-1;
+#if VAVA_EMBEDDED
+        memset(&batteries[s],0,sizeof(batteries[s]));
+#endif
         (void)reply(i,"{\"ok\":true,\"camera_reset_sent\":false}\n"); return;
 #endif
     }
@@ -1783,7 +2146,7 @@ static void admin_command(int i, char *line) {
         else (void)queue(i,json,strlen(json));
         return;
     }
-    if ((!strcmp(cmd,"record-get") || !strcmp(cmd,"record-delete")) && count==3) {
+    if ((!strcmp(cmd,"record-get") && (count==3 || count==4)) || (!strcmp(cmd,"record-delete") && count==3)) {
         uint64_t id=0; bool valid=strlen(words[2])==16;
         for (unsigned k=0;valid && k<16;++k) {
             char c=words[2][k];
@@ -1797,8 +2160,17 @@ static void admin_command(int i, char *line) {
             return;
         }
 #if MYVAVA_SDK
+        uint64_t expected_generation=0;
+        if(count==4){
+            char *end=NULL;errno=0;
+            if(words[3][0]>='0'&&words[3][0]<='9')expected_generation=strtoull(words[3],&end,10);
+            if(!end||*end||errno||!expected_generation){fail_admin(i,"invalid_storage_generation");return;}
+        }
         struct record_reader reader={.fd=-1};
         if (!recorder_reader_open(slot,expected_serial?expected_serial:registry[s].serial,id,&reader)) { fail_admin(i,"record_read_failed_or_busy"); return; }
+        if(expected_generation&&reader.storage_generation!=expected_generation){
+            recorder_reader_close(&reader);fail_admin(i,"storage_generation_conflict");return;
+        }
         clients[i].kind=DOWNLOAD; clients[i].slot=s; clients[i].download_reader=reader;
         clients[i].download_fd=-1; clients[i].download_remaining=reader.info.bytes; clients[i].close_after=false;
         clients[i].download_ts=reader.info.transport_stream;
@@ -1923,7 +2295,8 @@ static void admin_command(int i, char *line) {
     }
     if (!strcmp(cmd,"sleep") && count==2) {
         if (cam->live_requested || watchers(s) || cam->wake_until || cam->sleep_until || cam->settings.active ||
-            (cam->config.pending && !cam->config.halted) || recorder_state(slot).active) {
+            cam->arm.pending || (cam->config.pending && !cam->config.halted) || recorder_state(slot).active ||
+            recorder_state(slot).finishing) {
             fail_admin(i,"active_task_or_transition"); return;
         }
         if (cam->link[ALIVE]<0 || cam->link[CONTROL]<0 || !cam->control_ready) {
@@ -2359,6 +2732,20 @@ static void timers(void) {
 #endif
     for (int s=0;s<4;++s) {
         struct camera *cam=&cameras[s];
+        /* Hi1131 sends a complete sleep token roughly every 50 s while the
+         * main chip is off. An awake camera normally leaves this socket idle.
+         * Give a new socket its own grace even if the last report is old. */
+        if (registry[s].stage==3) {
+            int alive=cam->link[ALIVE];
+            if (alive>=0 && camera_keepalive_expired(&cam->power,clients[alive].born,now,
+                                                    cam->link[CONTROL]>=0,cam->wake_until!=0)) {
+                close_client(alive);
+            }
+#if VAVA_EMBEDDED
+            if (cam->link[CONTROL]<0 && cam->link[ALIVE]<0 && camera_offline_notice(&cam->power,now))
+                emit_event(MVE_CAMERA_OFFLINE,s,0,0,0,"no_camera_report_180s");
+#endif
+        }
         if (settings_tick(&cam->settings,now) && cam->link[CONTROL]>=0) {
             set_error(s,"setting_queue_timeout"); close_client(cam->link[CONTROL]);
         }
@@ -2405,18 +2792,24 @@ static void timers(void) {
 #if MYVAVA_SDK
         removing=removal_blocks((unsigned)s,registry[s].serial);
 #endif
-        bool busy=removing || cam->live_requested || watchers(s) || cam->settings.active ||
-            (cam->config.pending && !cam->config.halted) || cam->wake_until || cam->sleep_until || rec.active;
+        bool busy=removing || cam->live_requested || watchers(s) || cam->settings.active || cam->arm.pending ||
+            (cam->config.pending && !cam->config.halted) || cam->wake_until || cam->sleep_until || rec.active || rec.finishing;
+        /* A local preview import can manage sleep without touching the MCU's
+         * current PIR setting. Standalone Agent diagnostics keep legacy rules. */
+        bool idle_enabled=policies[s].idle_seconds && (policies[s].managed || local_pairing);
         if(link_recovery_tick(&cam->recovery,now,registry[s].stage==3 && registry[s].mac[0] &&
-                policies[s].managed && policies[s].idle_seconds,cam->control_ready,
-                cam->link[ALIVE]>=0,busy || rec.finishing)) {
+                idle_enabled,cam->control_ready,
+                cam->link[ALIVE]>=0,busy)) {
             set_error(s,"keepalive_missing_recovering");
             fprintf(stderr,"camera %d: recovering missing keepalive, attempt %u\n",s,cam->recovery.attempts);
             if(cam->link[CONTROL]>=0)close_client(cam->link[CONTROL]);
             if(cam->link[MEDIA]>=0)close_client(cam->link[MEDIA]);
         }
-        if (busy || !cam->arm.busy_at) cam->arm.busy_at=now;
-        if (policies[s].managed && policies[s].idle_seconds && !busy &&
+        /* Startup or a sleeping camera can leave control absent longer than
+         * the whole idle period. Give a reconnect its full reporting window
+         * before requesting sleep, even when PIR is unmanaged. */
+        if (busy || !cam->arm.busy_at || (local_pairing && !cam->control_ready)) cam->arm.busy_at=now;
+        if (idle_enabled && !busy &&
             now-cam->arm.busy_at>=(uint64_t)policies[s].idle_seconds*1000 &&
             cam->control_ready && cam->link[CONTROL]>=0 && cam->link[ALIVE]>=0) {
             if (send_command(cam->link[CONTROL],403,NULL)) {
@@ -2462,9 +2855,18 @@ static void timers(void) {
             if (c->fd<0) continue;
         }
         if ((c->kind==MEDIA || c->kind==ALIVE) && c->slot<0) (void)companion(i);
-        if (c->kind==MEDIA && c->slot>=0 && !c->camera_generation && now-c->born>10000) {
+        /* After a Mac service restart, media can precede the first control
+         * heartbeat by a full 10 s. Keep only a verified peer's socket pending,
+         * with reads paused until control can associate it with a generation. */
+        unsigned media_grace=local_pairing && c->mac[0] ? 20000 : 10000;
+        if (c->kind==MEDIA && c->slot>=0 && !c->camera_generation && now-c->born>media_grace) {
             set_error(c->slot,"media_control_timeout"); close_client(i); continue;
         }
+#if MYVAVA_SDK
+        if (c->guest.ticket[0]) {
+            if (now>=pair_until || !pairing_accepts(c->guest.serial)) { close_client(i);continue; }
+        } else
+#endif
         if (c->slot<0 && c->kind!=ADMIN && c->kind!=RTSP && c->kind!=HTTP && c->kind!=ASSET && now-c->born>10000) { close_client(i); continue; }
         if ((c->kind==ADMIN || c->kind==HTTP) && now-c->born>5000 && !c->close_after) { close_client(i); continue; }
         if (c->kind==STREAM && !c->keyframe && now-c->born>15000) {
@@ -2479,10 +2881,55 @@ static void timers(void) {
         if (c->tx_used>c->tx_sent && now>=c->tx_since && now-c->tx_since>10000) { set_error(c->slot,"output_timeout"); close_client(i); continue; }
     }
 }
+#if VAVA_EMBEDDED
+static void local_dispatch(void) {
+    atomic_store(&embedded->pulse,myvava_millis());
+    if (!sdk_storage_job && !atomic_load(&embedded->snapshot_ready) &&
+        atomic_exchange(&embedded->snapshot_requested,false)) {
+        size_t n=sdk_execute("status",embedded->snapshot,sizeof(embedded->snapshot),NULL);
+        if (n && n<sizeof(embedded->snapshot)) {
+            embedded->snapshot[n]=0;
+            embedded->snapshot_at=myvava_millis();
+            atomic_store(&embedded->snapshot_ready,true);
+        }
+    }
+    int phase=atomic_load(&embedded->phase);
+    if (phase!=CAMERA_QUEUED && phase!=CAMERA_BUSY) return;
+    if (myvava_millis()>=embedded->expires) {
+        if (phase==CAMERA_BUSY) {
+            storage_io_abandon(storage_worker,sdk_storage_job);
+            sdk_storage_job=0;
+            /* A write may already be in flight. Leave the journal outcome unknown. */
+            embedded->length=0;
+            atomic_store(&embedded->phase,CAMERA_DONE);
+            return;
+        }
+        strcpy(embedded->result,"{\"ok\":false,\"error\":\"command_expired\"}\n");
+        embedded->length=strlen(embedded->result);
+    } else {
+        atomic_store(&embedded->phase,CAMERA_BUSY);
+        size_t n=sdk_execute(embedded->command,embedded->result,sizeof(embedded->result),NULL);
+        if (n==MYVAVA_EXECUTE_PENDING) return;
+        if (!n || n>=sizeof(embedded->result)) {
+            strcpy(embedded->result,"{\"ok\":false,\"error\":\"response_limit\"}\n");
+            n=strlen(embedded->result);
+        }
+        embedded->length=n;
+    }
+    atomic_store(&embedded->phase,CAMERA_DONE);
+}
+#endif
 static void event_loop(void) {
+#if VAVA_EMBEDDED
+    while (!atomic_load(&embedded->stop)) {
+        local_dispatch();
+#else
     while (!stopping) {
 #if MYVAVA_SDK
         myvava_client_dispatch(server_client,sdk_execute,NULL);
+#endif
+#endif
+#if MYVAVA_SDK
         remote_media_tick();
 #endif
         timers();
@@ -2528,7 +2975,9 @@ static void event_loop(void) {
     }
 }
 static void usage(void) {
-    fprintf(stderr,"vava-stationd [--state-dir DIR] [--bind IPv4] [--ssid VAVA-name]\n"
+    fprintf(stderr,"vava-agent [--state-dir DIR] [--bind IPv4] [--ssid NAME]\n"
+        "  [--pair-camera-mac MAC] (limit enrollment to this camera)\n"
+        "  [--local-pairing 1] (L5 camera supplies Wi-Fi settings; no AP helper or Wi-Fi credentials)\n"
         "  [--password-file FILE] [--control-port N] [--media-port N] [--alive-port N]\n"
         "  [--pairing-serial 25_ASCII_ALNUM] (original VAPair name/key derivation)\n"
         "  [--archive-serial 25_ASCII_ALNUM] (station/date/camera native IDX hierarchy)\n"
@@ -2542,6 +2991,7 @@ static void usage(void) {
         "  [--nas-host HOST --nas-export /EXPORT --nas-mount /MOUNT --nas-station-id ID]\n"
         "  [--server-port 3731] [--server-poll-ms 1000] (DTLS/UDP; control and events)\n"
         "  [--record-keyring PRIVATE_KEY_DIR] (AES-256-GCM storage)\n"
+        "  [--record-encrypt 0|1] (new clips only; retain keyring for old encrypted clips)\n"
         "  [--continuous-quality 0|1] (experimental in-place switching)\n"
         "  [--diagnostic-defaults 1] (new cameras only; disables daily arm/sleep defaults)\n"
         "  Maintenance: --storage-key-create DIR | --storage-key-rotate DIR\n"
@@ -2583,6 +3033,7 @@ static bool options(int argc, char **argv) {
 #if MYVAVA_SDK
         else if (!strcmp(key,"--event-dir")) event_dir=val;
         else if (!strcmp(key,"--record-keyring")) record_keyring=val;
+        else if (!strcmp(key,"--record-encrypt")&&(!strcmp(val,"0")||!strcmp(val,"1"))) record_encrypt=val[0]-'0';
         else if (!strcmp(key,"--event-limit") && parse_number(val,4096,&num) && num>=16) event_limit=num;
         else if (!strcmp(key,"--server-host")) server_config.host=val;
         else if (!strcmp(key,"--device-id")) server_config.device_id=val;
@@ -2597,6 +3048,13 @@ static bool options(int argc, char **argv) {
 #endif
         else if (!strcmp(key,"--rtsp-port") && parse_number(val,65535,&num)) { rtsp_port=num; rtsp_enabled=true; }
         else if (!strcmp(key,"--ssid")) ssid=val;
+        else if (!strcmp(key,"--local-pairing") && parse_number(val,1,&num)) local_pairing=num!=0;
+        else if (!strcmp(key,"--pair-camera-mac")) {
+            if (pair_camera_mac[0] || strlen(val)!=17) return false;
+            for (unsigned j=0;j<17;++j)
+                pair_camera_mac[j]=(val[j]>='A' && val[j]<='F') ? (char)(val[j]-'A'+'a') : val[j];
+            if (!registry_mac(pair_camera_mac) || !strchr("02468ace",pair_camera_mac[1])) return false;
+        }
         else if (!strcmp(key,"--pairing-serial")) pairing_serial=val;
         else if (!strcmp(key,"--archive-serial")) archive_serial=val;
         else if (!strcmp(key,"--password-file")) password_file=val;
@@ -2617,9 +3075,13 @@ static bool options(int argc, char **argv) {
             if (errno || end==val || *end || v< -86400 || v>86400) return false; time_offset=(int)v;
         } else return false;
     }
+    /* A local registration may never expose an old WLAN password or enroll
+     * without a camera MAC, even when requested by a legacy launcher. */
+    if (local_pairing && (ssid || password_file || pairing_serial || ap_helper || lab_ip)) return false;
+    if (!ssid) ssid=local_pairing?"":"VAVA-Lab";
     struct in_addr a;
     if (inet_pton(AF_INET,bind_ip,&a)!=1 || inet_pton(AF_INET,rtsp_bind,&a)!=1 ||
-        inet_pton(AF_INET,http_bind,&a)!=1 || strlen(ssid)>31 || strncmp(ssid,"VAVA-",5)) return false;
+        inet_pton(AF_INET,http_bind,&a)!=1 || (!local_pairing&&!ssid[0]) || strlen(ssid)>31) return false;
     for (const char *s=ssid;*s;++s) if ((unsigned char)*s<32 || (unsigned char)*s>126) return false;
     if (pairing_serial) {
         if (strlen(pairing_serial)!=25) return false;
@@ -2668,6 +3130,9 @@ static bool setup(void) {
     struct flock lock={.l_type=F_WRLCK,.l_whence=SEEK_SET,.l_start=0,.l_len=0};
     if (lock_fd<0 || fcntl(lock_fd,F_SETLK,&lock)) { fprintf(stderr,"state directory already in use\n"); return false; }
     if (registry_load(state_dir,registry)) { fprintf(stderr,"invalid registry; refusing to overwrite it\n"); return false; }
+#if VAVA_EMBEDDED
+    if (clock_valid) battery_restore(state_dir,registry,batteries,unix_ms());
+#endif
 #if MYVAVA_SDK
     if(!removal_init(state_dir)){fprintf(stderr,"camera removal state unavailable or corrupt\n");return false;}
     if(!pairing_init(state_dir,registry)){fprintf(stderr,"pairing state unavailable or corrupt; refusing to overwrite it\n");return false;}
@@ -2686,12 +3151,20 @@ static bool setup(void) {
         record_dir=default_record_dir;
     }
 #if MYVAVA_SDK
-    if (event_dir && !(event_spool=myvava_events_start_guarded(event_dir,event_limit,storage_mount))) {
+    /* Local event metadata always lives under the camera state directory.
+     * The optional storage mount applies only to the recording volume. */
+#if VAVA_EMBEDDED
+    const char *event_mount=NULL;
+#else
+    const char *event_mount=storage_mount;
+#endif
+    if (event_dir && !(event_spool=myvava_events_start_guarded(event_dir,event_limit,event_mount))) {
         fprintf(stderr,"event worker initialization failed\n"); return false;
     }
     if(!recorder_retention_init(state_dir,!diagnostic_defaults))return false;
     recorder_clock(clock_valid);
     if(record_keyring&&!recorder_keys(record_keyring)){fprintf(stderr,"private recording keyring unavailable; encrypted recordings preserved\n");return false;}
+    if(record_encrypt>=0&&!recorder_set_encryption(record_encrypt!=0)){fprintf(stderr,"encrypted clip storage requires a valid recording keyring\n");return false;}
     if(event_spool){myvava_events_on_durable(event_spool,recording_event_saved,NULL);recorder_on_complete(recording_complete,event_spool);}
 #endif
     if(!record_archive_config(archive_serial,time_offset))return false;
@@ -2709,11 +3182,16 @@ static bool setup(void) {
     nas=nas_start(record_dir,state_dir,&nas_config);
     if(!nas){fprintf(stderr,"NAS configuration unavailable or corrupt\n");return false;}
     for(unsigned s=0;s<4;++s)nas_policy(nas,s,registry[s].serial,policies[s].nas_backup);
+#if VAVA_EMBEDDED
+    if (embedded->archive) {
+        uploader=upload_local(embedded->archive);
+#else
     if (server_config.host) {
         uploader=upload_start(record_dir,&server_config);
+#endif
         if (!uploader) { fprintf(stderr,"upload worker initialization failed\n"); return false; }
         server_config.files=upload_channel(uploader);
-        for (unsigned s=0;s<4;++s) upload_policy(uploader,s,registry[s].serial,policies[s].cloud_upload);
+        for (unsigned s=0;s<4;++s) upload_policy(uploader,s,registry[s].serial,upload_delivery_enabled(s));
     }
     storage_worker=storage_io_start(uploader,nas);if(!storage_worker){fprintf(stderr,"storage command worker initialization failed\n");return false;}
 #endif
@@ -2732,7 +3210,12 @@ static bool setup(void) {
         chmod(socket_path,0600) || listen(listeners[3],8)) return false;
     return true;
 }
+#if VAVA_EMBEDDED
+int camera_prepare(int argc, char **argv, struct local_camera *camera) {
+    embedded=camera;
+#else
 int main(int argc, char **argv) {
+#endif
 #if MYVAVA_SDK
     if (argc==2 && !strcmp(argv[1],"--transport-check")) {
         const char *error=myvava_transport_error();
@@ -2764,23 +3247,48 @@ int main(int argc, char **argv) {
     for (int i=0;i<MAX_CLIENTS;++i) { clients[i].fd=-1; clients[i].slot=-1; }
     for (int s=0;s<4;++s) for (int k=0;k<3;++k) cameras[s].link[k]=-1;
     if (!options(argc,argv)) { usage(); return 2; }
+#if !VAVA_EMBEDDED
     if (!process_signal_install(SIGPIPE,SIG_IGN) || !process_signal_install(SIGINT,signal_stop) ||
         !process_signal_install(SIGTERM,signal_stop)) {
         perror("sigaction"); return 1;
     }
+#endif
     if (!setup()) { perror("setup"); return 1; }
 #if MYVAVA_SDK
     emit_event(MVE_BOOT,-1,0,0,0,"process_started");
+#if VAVA_EMBEDDED
+    remote_media=mvm_client_new();
+    if (!remote_media) return 1;
+    embedded->events=event_spool;
+    embedded->media=remote_media;
+    embedded->files=server_config.files;
+#else
     server_config.events=event_spool;
     if(server_config.host){remote_media=mvm_client_new();if(!remote_media)return 1;server_config.media=remote_media;}
     if (server_config.host && !(server_client=myvava_client_start(&server_config))) {
         fprintf(stderr,"invalid SDK configuration or private key; refusing remote startup\n"); return 1;
     }
 #endif
+#endif
     platform_pair_close(now_ms());
+#if VAVA_EMBEDDED
+    fprintf(stderr,"local camera service ready; bind=%s TCP ports=%u/%u/%u\n",bind_ip,ports[0],ports[1],ports[2]);
+    return 0;
+}
+void *camera_run(void *arg) {
+    (void)arg;
+    event_loop();
+    atomic_store(&embedded->exited,true);
+    return NULL;
+}
+void camera_close(void) {
+    if (clock_valid && !battery_checkpoint(state_dir,registry,batteries))
+        fprintf(stderr,"could not save last battery reports\n");
+#else
     fprintf(stderr,"vava-stationd ready; bind=%s ports=%u/%u/%u; hardware unverified\n",
         bind_ip,ports[0],ports[1],ports[2]);
     event_loop();
+#endif
 #if MYVAVA_SDK
     myvava_client_stop(server_client);
     mvm_client_free(remote_media);
@@ -2796,5 +3304,7 @@ int main(int argc, char **argv) {
     platform_shutdown(now_ms());
     for (int i=0;i<LISTENER_COUNT;++i) if (listeners[i]>=0) close(listeners[i]);
     close(udp_fd); unlink(socket_path); close(lock_fd);
+#if !VAVA_EMBEDDED
     return 0;
+#endif
 }

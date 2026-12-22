@@ -37,6 +37,8 @@ static struct job finish_jobs[4];
 static struct record_info sessions[4];
 static int files[4]={-1,-1,-1,-1};
 static bool owned[4];
+static bool encrypt_new=true;
+static bool initialized, stopping;
 static struct ts_mux muxes[4];
 #if MYVAVA_SDK
 static EVP_MD_CTX *digests[4];
@@ -59,7 +61,11 @@ const char *recorder_keyring_path(void) {
     return NULL;
 #endif
 }
-bool recorder_encrypted(void) {return recorder_keyring_path()!=NULL;}
+bool recorder_set_encryption(bool enabled) {
+    pthread_mutex_lock(&lock);bool ok=!initialized&&(!enabled||recorder_keyring_path());
+    if(ok)encrypt_new=enabled;pthread_mutex_unlock(&lock);return ok;
+}
+bool recorder_encrypted(void) {return encrypt_new&&recorder_keyring_path()!=NULL;}
 const char *recorder_key_id(void) {
 #if MYVAVA_SDK
     return storage_keys?seal_keys_active(storage_keys):"";
@@ -75,7 +81,23 @@ static uint64_t storage_size(const struct record_info *r) {
 }
 static record_complete_fn complete;
 static void *complete_arg;
+static unsigned pending_events;
+static pthread_cond_t events_drained=PTHREAD_COND_INITIALIZER;
 void recorder_on_complete(record_complete_fn fn, void *arg) { complete=fn; complete_arg=arg; }
+static void event_done(void) {
+    pthread_mutex_lock(&lock);
+    if (pending_events && !--pending_events) pthread_cond_signal(&events_drained);
+    pthread_mutex_unlock(&lock);
+}
+static bool publish_event(const struct record_info *r, bool recovered) {
+    if (!complete) return true;
+    if (r->failed && !recovered) return complete(r,false,complete_arg);
+    /* The spool can invoke recorder_event_durable before complete returns. */
+    pthread_mutex_lock(&lock); ++pending_events; pthread_mutex_unlock(&lock);
+    if (complete(r,recovered,complete_arg)) return true;
+    event_done();
+    return false;
+}
 const char *recorder_format(const struct record_info *r) { return r->transport_stream?"mpegts-h264-aac":"h264-annex-b"; }
 static const char *extension(const struct record_info *r) { return r->encrypted?"sealed":r->transport_stream?"ts":"h264"; }
 static char directory[768];
@@ -92,7 +114,6 @@ static bool generation_matches(void){return !expected_generation||expected_gener
 static void storage_tick(void);
 static size_t queued_bytes;
 static uint64_t disk_bytes, quota_bytes, last_id;
-static bool initialized, stopping;
 static struct { uint64_t token, id; } readers[4];
 static uint64_t reader_sequence;
 static uint64_t recovery_before,recovery_next;
@@ -163,18 +184,32 @@ static uint64_t get64(const uint8_t *b) { return vava_u32(b)|((uint64_t)vava_u32
 static void event_marker(const struct record_info *r,uint8_t b[64]){memset(b,0,64);memcpy(b,"MVREVT01",8);put64(b+8,r->id);put64(b+16,r->generation);memcpy(b+24,r->sha256,32);vava_put32(b+60,vava_crc32(b,60));}
 static bool event_recorded(const struct record_info *r){char name[1024];if(!path(name,sizeof(name),r->id,"evtmark"))return false;int fd=store_open(name,O_RDONLY|O_CLOEXEC|O_NONBLOCK);if(fd<0)return false;uint8_t expected[64],actual[65];event_marker(r,expected);struct stat st;bool ok=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_uid==geteuid()&&!(st.st_mode&0077)&&st.st_nlink==1&&read(fd,actual,sizeof(actual))==64&&!memcmp(actual,expected,64);close(fd);return ok;}
 void recorder_event_durable(unsigned slot,const char *serial,uint64_t id,uint64_t generation){
-    struct record_info r;pthread_mutex_lock(&catalog_lock);bool found=recorder_available()&&record_index_get(slot,serial,id,&r)&&r.generation==generation;
-    int dir=found?recorder_directory_fd():-1;pthread_mutex_unlock(&catalog_lock);
-    if(dir<0)return;(void)fcntl(dir,F_SETFD,FD_CLOEXEC);uint8_t b[64];event_marker(&r,b);char temp[64],final[64];snprintf(temp,sizeof(temp),"vrec-%016" PRIx64 ".evtmark.tmp",id);snprintf(final,sizeof(final),"vrec-%016" PRIx64 ".evtmark",id);
+    /* New consumers are closed during shutdown, but clips already committed
+     * by the worker still need their durable event markers on this medium. */
+    struct record_info r;
+    pthread_mutex_lock(&catalog_lock);
+    pthread_mutex_lock(&lock);
+    bool available=initialized && catalog_healthy && generation_matches();
+    pthread_mutex_unlock(&lock);
+    bool found=available && record_index_get(slot,serial,id,&r) && r.generation==generation;
+    int dir=found?fcntl(directory_fd,F_DUPFD_CLOEXEC,0):-1;
+    pthread_mutex_unlock(&catalog_lock);
+    if (dir<0) { event_done(); return; }
+    uint8_t b[64];event_marker(&r,b);char temp[64],final[64];snprintf(temp,sizeof(temp),"vrec-%016" PRIx64 ".evtmark.tmp",id);snprintf(final,sizeof(final),"vrec-%016" PRIx64 ".evtmark",id);
     int fd=openat(dir,temp,O_WRONLY|O_CREAT|O_CLOEXEC|O_NOFOLLOW|O_NONBLOCK,0600);struct stat st;
     if(fd>=0){bool ok=!fstat(fd,&st)&&S_ISREG(st.st_mode)&&st.st_uid==geteuid()&&!(st.st_mode&0077)&&st.st_nlink==1&&!ftruncate(fd,0)&&write_all(fd,b,sizeof(b))&&!fsync(fd);if(close(fd))ok=false;if(ok&&!renameat(dir,temp,dir,final))(void)fsync(dir);}
     close(dir);
+    event_done();
 }
 static void recover_events(void){
     if(!complete||monotonic_ms()<recovery_next)return;
+    /* The same worker publishes both kinds. Let the previous batch finish
+     * writing its markers before treating missing markers as recovery work. */
+    pthread_mutex_lock(&lock);bool pending=pending_events!=0;pthread_mutex_unlock(&lock);
+    if(pending)return;
     struct record_info rows[16];unsigned n=recorder_snapshot_before(recovery_before,rows,16);
     for(unsigned i=0;i<n;++i){
-        if(!event_recorded(&rows[i])&&!complete(&rows[i],true,complete_arg)){recovery_next=monotonic_ms()+1000;return;}
+        if(!event_recorded(&rows[i])&&!publish_event(&rows[i],true)){recovery_next=monotonic_ms()+1000;return;}
         recovery_before=rows[i].id;
     }
     if(n<16){recovery_before=0;recovery_next=monotonic_ms()+60000;}else recovery_next=monotonic_ms()+100;
@@ -355,7 +390,7 @@ static void *run(void *unused) {
             sessions[s].active=false;sessions[s].finishing=false;catalog_records=count;
             if(!indexed){catalog_healthy=false;strcpy(storage_error,"catalog_index_failed");failed(s,"catalog_index_failed");}
             result=sessions[s];pthread_mutex_unlock(&lock);pthread_mutex_unlock(&catalog_lock);
-            if(complete&&!complete(&result,false,complete_arg)){recovery_before=0;recovery_next=monotonic_ms()+1000;}
+            if(!publish_event(&result,false)){recovery_before=0;recovery_next=monotonic_ms()+1000;}
         }
     }
     return NULL;
@@ -438,11 +473,18 @@ static bool attach_storage(void) {
             uint64_t id;int n=0;
             if(sscanf(e->d_name,"vrec-%16" SCNx64 ".%n",&id,&n)==1&&n==22&&
                 (!strcmp(e->d_name+n,"h264")||!strcmp(e->d_name+n,"ts")||!strcmp(e->d_name+n,"sealed")||!strcmp(e->d_name+n,"part"))){
-                char p[1024];if(path(p,sizeof(p),id,e->d_name+n)&&!store_stat(p,&st)&&S_ISREG(st.st_mode))disk_bytes+=(uint64_t)st.st_size;
+                char p[1024];bool exists=path(p,sizeof(p),id,e->d_name+n)&&!store_stat(p,&st)&&S_ISREG(st.st_mode);
                 if(id>last_id)last_id=id;
+                /* No recording session survives attach/restart. A .part with
+                 * no committed metadata is never playable: reclaim only this
+                 * recognized staging file, preserving committed blobs. */
+                if(exists&&!strcmp(e->d_name+n,"part")&&!record_index_has(id)){
+                    if(st.st_uid!=geteuid()||st.st_nlink!=1||store_unlink(p)){ok=false;break;}
+                }else if(exists)disk_bytes+=(uint64_t)st.st_size;
             }
         }
     }
+    if(ok)ok=!fsync(directory_fd);
     uint64_t archive_bytes=0,removed=0;if(ok)ok=record_archive_reconcile(directory_fd,false,&archive_bytes,&removed);disk_bytes+=archive_bytes;
     closedir(d);
     record_index_sort();
@@ -468,6 +510,12 @@ static void storage_tick(void){
 }
 static bool start_storage(const char *dir,uint64_t quota,const char *mount,bool dynamic){
     if(initialized||!storage_path_valid(dir)||!quota||(mount&&*mount&&(!storage_path_valid(mount)||strncmp(dir,mount,strlen(mount))||dir[strlen(mount)]!='/')))return false;
+#if MYVAVA_SDK
+    /* LuCI has no Server boot guard. Give local storage guards a fresh epoch
+     * across daemon restarts, while keeping JSON numbers exactly representable. */
+    if(!storage_generation){uint64_t epoch;if(!myvava_random((uint8_t *)&epoch,sizeof(epoch)))return false;
+        storage_generation=(epoch&((UINT64_C(1)<<52)-1))+1;}
+#endif
     strcpy(directory,dir);quota_bytes=quota;snprintf(mount_guard,sizeof(mount_guard),"%s",mount?mount:"");removable=dynamic;
     strcpy(storage_error,"storage_initializing");stopping=false;
     if(!dynamic&&!attach_storage())return false;
@@ -560,7 +608,18 @@ void recorder_shutdown(void) {
     if (!initialized) return;
     for (unsigned s=0;s<4;++s) recorder_finish(s,"service_shutdown");
     pthread_mutex_lock(&lock); stopping=true; pthread_cond_signal(&ready); pthread_mutex_unlock(&lock);
-    pthread_join(worker,NULL);pthread_mutex_lock(&catalog_lock);pthread_mutex_lock(&lock);initialized=false;catalog_healthy=false;pthread_mutex_unlock(&lock);record_index_close();close(directory_fd);directory_fd=-1;pthread_mutex_unlock(&catalog_lock);if(retention_dir>=0)close(retention_dir);retention_dir=-1;
+    pthread_join(worker,NULL);
+    /* The event spool is still running. A full or unavailable spool may never
+     * acknowledge, so leave unmarked clips for the next startup in that case. */
+    struct timespec until;
+    pthread_mutex_lock(&lock);
+    if (pending_events && !clock_gettime(CLOCK_REALTIME,&until)) {
+        until.tv_sec+=2;
+        while (pending_events && !pthread_cond_timedwait(&events_drained,&lock,&until)) {}
+    }
+    pending_events=0;
+    pthread_mutex_unlock(&lock);
+    pthread_mutex_lock(&catalog_lock);pthread_mutex_lock(&lock);initialized=false;catalog_healthy=false;pthread_mutex_unlock(&lock);record_index_close();close(directory_fd);directory_fd=-1;pthread_mutex_unlock(&catalog_lock);if(retention_dir>=0)close(retention_dir);retention_dir=-1;
 #if MYVAVA_SDK
     seal_keys_free(storage_keys);storage_keys=NULL;keyring_path[0]=0;
 #endif
@@ -851,4 +910,14 @@ static void retention_tick(void){
     }
     pthread_mutex_unlock(&catalog_lock);
     if(n<16&&removed<4){retention.after=0;retention.next=ms+1000;}
+}
+
+const char *recorder_timeline(unsigned slot,const char *serial,uint64_t generation,uint64_t from,uint64_t to,char *out,size_t size){
+    struct record_timeline t;if((serial&&slot>=4)||!record_timeline_init(&t,from,to))return "invalid_record_query";
+    pthread_mutex_lock(&catalog_lock);pthread_mutex_lock(&lock);
+    const char *error=!catalog_healthy||stopping||!generation_matches()?"storage_changed_or_unavailable":generation&&generation!=storage_generation?"storage_generation_conflict":NULL;
+    uint64_t current=storage_generation;pthread_mutex_unlock(&lock);
+    if(!error&&!record_index_timeline(slot,serial,&t))error="storage_catalog_unavailable";
+    if(!error&&!record_timeline_json(&t,"tf",current,out,size))error="record_response_limit";
+    pthread_mutex_unlock(&catalog_lock);return error;
 }

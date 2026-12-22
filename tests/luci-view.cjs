@@ -10,6 +10,7 @@ const source = fs.readFileSync(path.join(__dirname,
 async function render(readonly = false) {
   let tick, now = 0, modal = null, pairing = { id: 'old', phase: 'completed', active: false, remaining_ms: 0 };
   const commands = [], notifications = [];
+  const formOptions = [];
   let devices = [
     { slot: 0, serial: 'CAMERA-A', paired: true, state: 'sleep_observed', profile: { name: '门口' }, recording: {} },
     { slot: 1, serial: 'CAMERA-B', paired: true, state: 'offline', profile: {}, recording: {} }
@@ -22,7 +23,7 @@ async function render(readonly = false) {
       set textContent(value) { this.children = [value]; } };
   }
   class Map {
-    constructor() { this.tabs = []; this.options = []; }
+    constructor() { this.tabs = []; this.options = formOptions; }
     section() {
       return {
         tab: (name, title) => this.tabs.push({ name, title }),
@@ -46,6 +47,7 @@ async function render(readonly = false) {
   }
   const view = vm.runInNewContext(`(function() { ${source}\n })()`, {
     E, URL, performance: { now: () => now },
+    clips: { create: () => ({ element: E('div'), load: async () => {}, setDevices() {} }) },
     form: { Map, NamedSection: class {}, Flag: class {}, Value: class {}, DummyValue: class {} },
     view: { extend: definition => definition },
     uci: { load: async () => {}, get: () => undefined },
@@ -98,7 +100,7 @@ async function render(readonly = false) {
   const root = await view.render();
   const settle = () => new Promise(resolve => setImmediate(resolve));
   await settle();
-  return { root, commands, notifications, get modal() { return modal; },
+  return { root, commands, notifications, formOptions, get modal() { return modal; },
     setPairing(value) { pairing = value; },
     setDevices(value) { devices = value; },
     setRemoval(value) {
@@ -141,6 +143,22 @@ function active(remaining = 120000) {
   return { id: 'new', phase: 'waiting_camera', active: true, remaining_ms: remaining };
 }
 
+test('LuCI accepts an existing IoT SSID and an optional unicast pairing MAC', async () => {
+  const { formOptions } = await render();
+  const ssid = formOptions.find(option => option.name === 'ssid');
+  const mac = formOptions.find(option => option.name === 'pair_camera_mac');
+  for (const name of ['VAVA-Test', 'Home IoT', 'x'.repeat(31)]) assert.equal(ssid.validate('main', name), true);
+  for (const name of ['', 'x'.repeat(32), 'Home\nIoT']) assert.notEqual(ssid.validate('main', name), true);
+  for (const value of ['', '02:00:00:00:00:AB']) assert.equal(mac.validate('main', value), true);
+  for (const value of ['00:00:00:00:00:00','01:00:00:00:00:10','invalid']) assert.notEqual(mac.validate('main', value), true);
+});
+
+test('LuCI clip encryption defaults on and persists an explicit off value in local storage settings', async () => {
+  const { formOptions } = await render();
+  const option=formOptions.find(option=>option.name==='record_encrypt');
+  assert.equal(option.tab,'storage');assert.equal(option.default,'1');assert.equal(option.rmempty,false);
+});
+
 test('LuCI administrator can pair; pairing and status occupy separate native tabs', async () => {
   const { root } = await render();
   assert.equal(buttons(root).length, 7);
@@ -149,7 +167,7 @@ test('LuCI administrator can pair; pairing and status occupy separate native tab
   assert.equal(text(buttons(root)[0]), '打开配对窗口');
   assert.equal(root.tag, 'form');
   assert.deepEqual(Array.from(root.children, child => child.attrs['data-tab']),
-    ['general', 'server', 'pairing', 'camera', 'storage', 'advanced', 'status']);
+    ['general', 'server', 'pairing', 'camera', 'storage', 'clips', 'advanced', 'status']);
   const pairingTab = root.children.find(child => child.attrs['data-tab'] === 'pairing');
   const statusTab = root.children.find(child => child.attrs['data-tab'] === 'status');
   assert.equal(buttons(pairingTab).length, 7);

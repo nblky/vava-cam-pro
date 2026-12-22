@@ -16,7 +16,7 @@ services:
     environment:
       VAVA_DATA_DIR: /var/lib/vava-server
       VAVA_DEVICE_KEYS: /etc/vava-server/devices.keys
-      VAVA_ADMIN_PASSWORD_FILE: /etc/vava-server/initial-admin-password
+      VAVA_ADMIN_PASSWORD_FILE: "${VAVA_ADMIN_PASSWORD_FILE:-}"
       VAVA_WEB_BIND: 0.0.0.0
       VAVA_WEB_PORT: 8443
       VAVA_WEB_CERT: /etc/vava-server/tls/fullchain.pem

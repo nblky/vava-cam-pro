@@ -22,8 +22,9 @@ static bool text_valid(const uint8_t *p, size_t n) {
 const char *myvava_event_name(unsigned k) {
     static const char *names[]={"invalid","station_started","pairing_stage_saved","camera_report_200",
         "pir_wake_report","recording_requested","recording_stop_requested","journal_gap",
-        "recording_committed","recording_failed","recording_recovered"};
-    return k>=MVE_BOOT && k<=MVE_RECORD_RECOVERED?names[k]:names[0];
+        "recording_committed","recording_failed","recording_recovered",
+        "camera_low_battery","camera_offline"};
+    return k<sizeof(names)/sizeof(names[0])?names[k]:names[0];
 }
 const char *myvava_event_category(unsigned kind) {
     if(kind==MVE_DETECTION||kind==MVE_PIR_WAKE)return "detection";
@@ -42,7 +43,7 @@ void myvava_event_encode(uint8_t p[MYVAVA_EVENT_SIZE], const struct myvava_event
 }
 bool myvava_event_decode(const uint8_t *p, size_t n, struct myvava_event *e) {
     if (n!=MYVAVA_EVENT_SIZE || memcmp(p,"MVE1",4) || p[79] || p[78]>1 ||
-        (p[76]>3 && p[76]!=255) || p[77]<MVE_BOOT || p[77]>MVE_RECORD_RECOVERED ||
+        (p[76]>3 && p[76]!=255) || p[77]<MVE_BOOT || p[77]>MVE_CAMERA_OFFLINE ||
         !text_valid(p+80,32) || !text_valid(p+112,48) || !get(p+20,8) || get(p+20,8)>INT64_MAX) return false;
     memset(e,0,sizeof(*e)); memcpy(e->origin,p+4,16); e->sequence=get(p+20,8);
     e->monotonic_ms=get(p+28,8); e->unix_ms=get(p+36,8); e->generation=get(p+44,8);

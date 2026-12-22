@@ -35,7 +35,7 @@ else:
     env = {**os.environ, 'VAVA_MOCK_STORE':str(store), 'VAVA_MOCK_LOG':str(log)}
     mock_path = str(bin_dir)+':'+os.environ['PATH']
     paths = {}
-    for name in ('vava-network','vava-ap','vava-agent.init','vava-ntp','vava-agent-status','vava-agent-pair','vava-agent-unpair','vava-agent-reset','vava-agent-name'):
+    for name in ('vava-network','vava-ap','vava-agent.init','vava-ntp','vava-agent-status','vava-agent-pair','vava-agent-unpair','vava-agent-reset','vava-agent-name','vava-agent-records','vava-agent-record-delete'):
         original = (ROOT/'vava-station/openwrt/vava-agent/files'/name).read_text()
         subprocess.run(['sh','-n',str(ROOT/'vava-station/openwrt/vava-agent/files'/name)],check=True)
         # Only the test copy changes. Production scripts keep fixed trusted paths.
@@ -126,6 +126,18 @@ start_service
     assert 'command /usr/bin/vava-agent ' in procd.read_text()
     assert '--server-host' not in procd.read_text() and '--http' not in procd.read_text()
     assert '--pairing-serial 0123456789ABCDEFG12345678' in procd.read_text()
+    assert '--pair-camera-mac' not in procd.read_text()
+    targeted=local.replace('case "$3" in', 'case "$3" in\n pair_camera_mac) eval "$1=02:00:00:00:00:01";;')
+    service(targeted,True)
+    assert '--pair-camera-mac 02:00:00:00:00:01' in procd.read_text()
+    assert '--record-encrypt 1' in procd.read_text()
+    before=procd.read_text()
+    unencrypted=local.replace('local_only) eval "$1=1";;', 'local_only) eval "$1=1";; record_encrypt) eval "$1=0";;')
+    service(unencrypted,True)
+    added=procd.read_text()[len(before):]
+    assert '--record-encrypt 0' in added and '--record-keyring '+str(keyring) in added
+    assert (keyring/'active').read_text()=='synthetic'
+    checks.append('procd preserves keys while selecting encrypted or plaintext new clips')
     assert not (record_mount/'recordings').exists(), 'startup must not create recording directories on an unmounted path'
     checks.append('renamed procd service rejects absent remote credentials and allows explicit standalone startup without card I/O')
     before=procd.read_text()
@@ -182,4 +194,33 @@ start_service
     helper='/usr/libexec/vava-agent-name'
     assert helper not in acl['read']['file'] and acl['write']['file'][helper]==['exec']
     checks.append('name helper requires exact slot, serial and revision, passes UTF-8/empty names as one argument, and is write-ACL only')
+    before=procd.read_text()
+    for args in [(),('delete','0','CAM','0'*16,'1'),('cameras',),('cameras','64'),('cameras','01'),
+                 ('all','0'*15,'0','0','0'),('all','0'*16,'1\n','0','0'),('all','0'*16,'0','0','-1'),
+                 ('camera','4','CAM','0'*16,'0','0','0'),('camera','0','$(id)','0'*16,'0','0','0'),
+                 ('camera','0','CAM','0'*16,'9007199254740992','0','0'),
+                 ('download','0','CAM','f'*16,'0'),('download','0','CAM','F'*16,'1'),
+                 ('download','0','CAM','f'*16,'1','/etc/shadow')]:
+        run('vava-agent-records',*args,ok=False)
+    assert procd.read_text()==before
+    for args,expected in [
+        (('cameras','0'),'record-cameras 0'),
+        (('all','0'*16,'0','0','0'),'record-query-all '+'0'*16+' 0 0 0'),
+        (('camera','2','OLD-CAMERA','a'*16,'7','1','9'),'if-serial OLD-CAMERA record-query 2 '+'a'*16+' 7 1 9'),
+        (('download','2','OLD-CAMERA','a'*16,'7'),'if-serial OLD-CAMERA record-get 2 '+'a'*16+' 7')]:
+        run('vava-agent-records',*args)
+        assert procd.read_text().strip().endswith(expected)
+    before=procd.read_text()
+    for args in [(),('0','CAM','0'*16),('0','CAM','0'*16,'0'),('0','CAM','0'*16,'01'),
+                 ('4','CAM','0'*16,'1'),('0','../CAM','0'*16,'1'),('0','CAM','0'*16,'1;rm'),
+                 ('0','CAM','0'*16,'18446744073709551616'),('0','CAM','0'*16,'1','extra')]:
+        run('vava-agent-record-delete',*args,ok=False)
+    assert procd.read_text()==before
+    run('vava-agent-record-delete','2','OLD-CAMERA','a'*16,'7')
+    assert procd.read_text().strip().endswith('if-serial OLD-CAMERA record-delete 2 '+'a'*16+' 7')
+    assert acl['read']['file']['/usr/libexec/vava-agent-records']==['exec']
+    assert acl['read']['cgi-io']==['exec']
+    assert '/usr/libexec/vava-agent-record-delete' not in acl['read']['file']
+    assert acl['write']['file']['/usr/libexec/vava-agent-record-delete']==['exec']
+    checks.append('standalone clip helpers reject path/command injection, separate read/delete ACLs and guard archived slot/SN/ID/generation')
 print(json.dumps({'ok':True,'host_mock_only':True,'checks':checks},ensure_ascii=False,indent=2))

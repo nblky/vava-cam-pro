@@ -6,6 +6,7 @@
 "require uci";
 "require ui";
 "require poll";
+"require vava-agent.clips as clips";
 
 var serviceList = rpc.declare({ object: 'service', method: 'list', params: ['name'], expect: { '': {} } });
 function privatePath(value) {
@@ -24,9 +25,9 @@ return view.extend({
     var s = m.section(form.NamedSection, 'main', 'service'); s.anonymous = true;
     s.tab('general', '运行与服务'); s.tab('server', '服务器连接');
     s.tab('pairing', '摄像头配对'); s.tab('camera', '摄像头网络');
-    s.tab('storage', '本地存储'); s.tab('advanced', '高级'); s.tab('status', '运行状态');
+    s.tab('storage', '本地存储'); s.tab('clips', '事件短片'); s.tab('advanced', '高级'); s.tab('status', '运行状态');
     var o = s.taboption('general', form.Flag, 'enabled', '启用 VAVA Agent'); o.rmempty = false;
-    o = s.taboption('general', form.Flag, 'local_only', '本地独立模式', '开启后不连接远端服务器，仍可在本机完成配对与事件录像。'); o.rmempty = false;
+    o = s.taboption('general', form.Flag, 'local_only', '本地独立模式', '开启后不连接远端服务器，仍可配对并在已挂载的 TF / USB 上记录事件短片；当前不提供无卡内存录像。'); o.rmempty = false;
     o = s.taboption('general', form.Value, 'management_url', '管理平台地址');
     o.placeholder = 'https://vava.example.com';
     o.validate = function(section, value) { return !value || managerURL(value) || '填写 HTTPS 地址；本机调试可使用回环 HTTP。'; };
@@ -40,16 +41,22 @@ return view.extend({
       opt.rmempty = false; return opt;
     }
     path('server', 'server_key_file', '设备 PSK 文件', '服务器与本基站独享的 32 字节十六进制密钥文件，权限 0600；页面不读取或显示密钥。');
-    o = s.taboption('camera', form.Value, 'camera_bind', '摄像头侧地址'); o.datatype = 'ip4addr'; o.default = '172.26.168.1';
-    o = s.taboption('camera', form.Value, 'ssid', '正式 Wi-Fi 名称');
-    o.validate = function(section, value) { return /^VAVA-[\x20-\x7e]{0,26}$/.test(value) || '原固件要求以 VAVA- 开头，最多 31 位可打印 ASCII 字符。'; };
+    o = s.taboption('camera', form.Value, 'camera_bind', '摄像头侧地址', 'Agent 的本机监听地址。原厂相机固定连接 172.26.168.1，修改这里不会改变相机的目标。'); o.datatype = 'ip4addr'; o.default = '172.26.168.1';
+    o = s.taboption('camera', form.Value, 'ssid', '正式 Wi-Fi 名称', '配对时下发，需与密码文件匹配。原厂相机在部分重试路径检查 VAVA-，其他名称仍在试验。修改此项不会创建热点或切换已配对相机。');
+    o.rmempty = false;
+    o.validate = function(section, value) { return /^[\x20-\x7e]{1,31}$/.test(value) || '填写 1–31 位可打印 ASCII 字符。'; };
+    o = s.taboption('camera', form.Value, 'pair_camera_mac', '限定配对相机的 Wi-Fi MAC', '可留空。填写后仅向邻居表中匹配的相机下发 Wi-Fi 信息，对已登记相机的日常连接无影响。');
+    o.validate = function(section, value) { return !value || (/^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$/i.test(value) && value !== '00:00:00:00:00:00') || '请填写单播 MAC 地址，例如 02:00:00:00:00:01。'; };
     o = s.taboption('camera', form.Value, 'pairing_serial', '配对用原厂基站 SN', '按原厂规则生成 VAPair- 临时热点。');
     o.validate = function(section, value) { return !value || /^[A-Za-z0-9]{25}$/.test(value) || '原厂 SN 需为 25 位字母或数字。'; };
     path('camera', 'password_file', '正式 Wi-Fi 密码文件');
     path('storage', 'storage_mount', 'TF / USB 挂载点', '请先在 OpenWrt 磁盘管理中挂载；Agent 不会格式化磁盘，也不会向未挂载的同名目录写录像。');
     path('storage', 'record_dir', '事件短片目录');
     o = s.taboption('storage', form.Value, 'record_max_mb', '本地录像配额（MiB）'); o.datatype = 'range(1,1048576)'; o.rmempty = false;
-    path('storage', 'record_keyring', '录像密钥目录', '首次启用前执行 vava-agent --storage-key-create；已有密钥必须连同状态一起备份。');
+    o = s.taboption('storage', form.Flag, 'record_encrypt', '加密存储事件片段',
+      '默认开启。保存并应用后重启 Agent，之后的新片段按此设置保存；关闭后使用普通音视频文件。历史片段保持原格式，仍可回放、下载与删除。与 Server 录像加密设置独立。');
+    o.default = '1'; o.rmempty = false;
+    path('storage', 'record_keyring', '录像密钥目录', '首次启用前执行 vava-agent --storage-key-create；关闭新片段加密后仍需保留此目录，用于读取旧加密片段。已有密钥必须连同状态一起备份。');
     path('storage', 'event_dir', '事件日志目录');
     path('advanced', 'state_dir', '持久状态目录');
     o = s.taboption('advanced', form.Value, 'archive_serial', '归档基站 SN');
@@ -63,7 +70,7 @@ return view.extend({
       credentials_sent: '已发送配网信息', waiting_formal_connection: '等待正式连接',
       waiting_confirmation: '等待摄像头确认', completed: '已完成', cancelled: '已取消',
       expired: '已超时', interrupted: '已中断', failed: '失败' };
-    var latestRemoval = null, removalDialog = null, renameDialog = null;
+    var latestRemoval = null, removalDialog = null, renameDialog = null, clipPanel = null;
     function renameCamera(device) {
       return ui.createHandlerFn(this, function() {
         if (m.readonly) return;
@@ -302,9 +309,11 @@ return view.extend({
           if (data && data.ok) {
             nodes.push(E('p', {}, '已登记摄像头：' + data.devices.length + ' / 4 · 本地录像：' + data.storage.records + ' 段'));
             nodes.push(E('p', {}, '时钟：' + (data.clock_valid ? '已同步' : '等待 NTP') + ' · 存储：' + (data.storage.available ? '可用' : '暂不可用')));
+            nodes.push(E('p', {}, '新事件片段：' + (data.storage.encrypted === true ? '加密存储' : data.storage.encrypted === false ? '普通存储' : '未报告存储格式')));
             var pairing = data.pairing || {};
             receiveRemoval(data.removal || null);
             drawCameras(data.devices, pairing.active);
+            if (clipPanel) clipPanel.setDevices(data.devices);
             if (latestRemoval && latestRemoval.phase !== 'idle') nodes.push(E('p', {}, operationTitle(latestRemoval) + '：' +
               operationPhase(latestRemoval) + ' · ' + latestRemoval.serial));
             nodes.push(E('p', {}, '配对阶段：' + (phases[pairing.phase] || pairing.phase || '空闲') +
@@ -390,12 +399,18 @@ return view.extend({
     };
     o = s.taboption('status', form.DummyValue, '_status');
     o.renderWidget = function() { return status; };
+    o = s.taboption('clips', form.DummyValue, '_clips');
+    o.renderWidget = function() {
+      clipPanel = clips.create({ readonly: function() { return m.readonly; } });
+      return clipPanel.element;
+    };
     return m.render().then(function(node) {
       poll.add(function() {
         drawPairing();
         if (performance.now() - lastRefresh >= (dialog || removalDialog || renameDialog || (latestRemoval && latestRemoval.active) ? 2000 : 5000)) return refresh();
       }, 1);
       refresh();
+      if (clipPanel) clipPanel.load();
       return node;
     });
   }

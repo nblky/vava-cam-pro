@@ -12,8 +12,8 @@ enum { JOBS=4,OUTPUT=16384 };
 struct io_job {uint64_t id,generation;bool running,done,abandoned;unsigned slot;char serial[32],command[512],result[OUTPUT];};
 struct storage_io {pthread_mutex_t lock;pthread_cond_t wake;pthread_t worker;bool stop;uint64_t sequence;struct uploader *upload;struct nas *nas;struct io_job jobs[JOBS];};
 bool storage_io_command(const char *name,bool station){
-    const char *global[]={"storage-cleanup","upload-rate","storage-policy","storage-policy-set","record-cameras","record-query-all"};
-    const char *camera[]={"record-info","record-list","record-query","record-delete","record-export","record-preview","export-list","export-cancel","export-retry","export-forget","upload-list","nas-list","upload-task","nas-task"};
+    const char *global[]={"storage-cleanup","upload-rate","storage-policy","storage-policy-set","record-cameras","record-query-all","record-timeline-all"};
+    const char *camera[]={"record-info","record-list","record-query","record-timeline","record-delete","record-export","record-preview","export-list","export-cancel","export-retry","export-forget","upload-list","nas-list","upload-task","nas-task"};
     const char **names=station?global:camera;size_t count=station?sizeof(global)/sizeof(*global):sizeof(camera)/sizeof(*camera);
     for(size_t i=0;i<count;++i)if(!strcmp(name,names[i]))return true;return false;
 }
@@ -35,6 +35,11 @@ static void execute(struct storage_io *io,struct io_job *j){
     }
     else if(!strcmp(cmd,"storage-cleanup")&&count==1){uint64_t removed=0;ok=recorder_cleanup(&removed);if(ok)snprintf(j->result,OUTPUT,"{\"ok\":true,\"removed_bytes\":%" PRIu64 "}\n",removed);error="cleanup_requires_idle_storage_or_io_failed";}
     else if(!strcmp(cmd,"upload-rate")&&(count==1||count==2)){unsigned rate=0;ok=io->upload&&(count==1||(number(words[1],4096,&rate)&&upload_rate(io->upload,rate)));if(ok)snprintf(j->result,OUTPUT,"{\"ok\":true,\"rate_kib\":%u,\"scope\":\"cloud_upload\"}\n",upload_get_rate(io->upload));error="upload_rate_unavailable_or_invalid";}
+    else if((!strcmp(cmd,"record-timeline-all")&&count==4)||(!strcmp(cmd,"record-timeline")&&count==5)){
+        unsigned at=!strcmp(cmd,"record-timeline")?2:1;uint64_t generation,from,to;
+        if(wide_number(words[at],&generation)&&wide_number(words[at+1],&from)&&wide_number(words[at+2],&to)){
+            const char *e=recorder_timeline(j->slot,at==2?j->serial:NULL,generation,from,to,j->result,OUTPUT);ok=e==NULL;if(e)error=e;}
+    }
     else if(!strcmp(cmd,"record-query-all")&&count==5){uint64_t before,generation,from,to;
         if(identifier(words[1],&before)&&wide_number(words[2],&generation)&&wide_number(words[3],&from)&&wide_number(words[4],&to)){
             const char *e=recorder_query_all(before,generation,from,to,j->result,OUTPUT);ok=e==NULL;if(e)error=e;}
@@ -48,7 +53,12 @@ static void execute(struct storage_io *io,struct io_job *j){
     }else if(!strcmp(cmd,"export-list")&&count==2){ok=upload_exports_json(io->upload,j->slot,j->serial,j->result,OUTPUT);error="export_status_unavailable";}
     else if(count>=3&&identifier(words[2],&id)){
         if(!strcmp(cmd,"record-info")&&count==3){ok=recorder_info_json(j->slot,j->serial,id,j->result,OUTPUT);error="storage_catalog_unavailable";}
-        else if(!strcmp(cmd,"record-delete")&&count==3){const char *e=recorder_delete_result(j->slot,j->serial,id);ok=e==NULL;if(e)error=e;}
+        else if(!strcmp(cmd,"record-delete")&&(count==3||count==4)){
+            uint64_t expected=0;
+            if(count==4&&(!wide_number(words[3],&expected)||!expected)){error="invalid_storage_generation";}
+            else if(count==4&&expected!=j->generation){error="storage_generation_conflict";}
+            else {const char *e=recorder_delete_result(j->slot,j->serial,id);ok=e==NULL;if(e)error=e;}
+        }
         else if((!strcmp(cmd,"record-export")||!strcmp(cmd,"record-preview"))&&count==4&&identifier(words[3],&alias)){ok=!strcmp(cmd,"record-preview")?upload_preview(io->upload,j->slot,j->serial,id,alias):upload_export(io->upload,j->slot,j->serial,id,alias);error="export_unavailable_or_conflict";if(ok)snprintf(j->result,OUTPUT,"{\"ok\":true,\"id\":\"%016" PRIx64 "\"}\n",alias);}
         else if((!strcmp(cmd,"export-cancel")||!strcmp(cmd,"export-retry"))&&count==3){ok=upload_export_action(io->upload,j->slot,j->serial,id,!strcmp(cmd,"export-cancel"));error="export_unavailable_or_conflict";}
         else if(!strcmp(cmd,"export-forget")&&count==3){ok=upload_export_forget(io->upload,j->slot,j->serial,id);error="export_unavailable_or_conflict";}

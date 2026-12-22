@@ -122,6 +122,60 @@ class StorageTests(ExportTests):
         self.assertTrue(self.result(task['id'])['ok'])
         self.assertTrue(self.command('if-serial SIM-EVENT-0001 settings 0')['ok'])
 
+    def prepare_faults(self):
+        old=self.pir_clip(cloud=False)
+        if self.camera:self.camera.close();self.camera=None
+        self.stop_proc(self.station)
+        library=self.root/('fault.dylib' if platform.system()=='Darwin' else 'fault.so')
+        subprocess.run(['cc','-dynamiclib' if platform.system()=='Darwin' else '-shared','-fPIC',
+                        str(sdk.ROOT/'tests/storage_fault.c'),'-o',str(library)],check=True,timeout=30)
+        marker=self.root/'storage-fault'
+        self.storage_test_env={('DYLD_INSERT_LIBRARIES' if platform.system()=='Darwin' else 'LD_PRELOAD'):str(library),
+            'MYVAVA_TEST_FAIL_MARKER':str(marker),'MYVAVA_TEST_FAIL_DIRECTORY':str((self.root/'station/recordings').resolve())}
+        self.station=self.start_station();self.ready_remote()
+        self.camera=sdk.camera_sim.Camera("127.0.0.1",self.local_status()['ports'],"SIM-EVENT-0001",b"\0\0\0\1\x65test",False);self.camera.auto_media=False
+        return old,marker
+
+    def exercise_io_fault(self,operation,error):
+        old,marker=self.prepare_faults()
+        self.assertTrue(sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record 0 start')['ok'])
+        if operation=='write':marker.write_text(f'{operation}:{error}')
+        self.send_frames(self.frames)
+        if operation=='fsync':
+            self.wait(lambda:self.local_status()['devices'][0]['recording']['frames']==15)
+            marker.write_text(f'{operation}:{error}')
+        try:
+            self.assertTrue(sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record 0 stop')['ok'])
+            self.wait(lambda:marker.with_suffix('.entered').exists())
+            self.wait(lambda:not self.local_status()['devices'][0]['recording']['finishing'])
+            failed=self.local_status()['devices'][0]['recording'];self.assertTrue(failed['failed'])
+            for _ in range(4):
+                began=time.monotonic();self.assertTrue(sdk.request(self.station_socket,'status')['ok']);self.assertLess(time.monotonic()-began,.5)
+            rows=sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record-list 0')['records']
+            self.assertEqual([r['id'] for r in rows],[old['id']])
+        finally:marker.unlink(missing_ok=True)
+        self.storage_ready()
+        self.assertTrue(sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record 0 start')['ok'])
+        self.send_frames(self.frames);self.wait(lambda:self.local_status()['devices'][0]['recording']['frames']==15)
+        rows=self.finish()['records'];self.assertEqual(len(rows),2);self.assertIn(old['id'],[r['id'] for r in rows])
+        self.verify_clip(next(r for r in rows if r['id']!=old['id']),self.frames)
+
+    def test_full_disk_write_does_not_publish_partial_clip_and_recovers(self):
+        self.exercise_io_fault('write',__import__('errno').ENOSPC)
+
+    def test_read_only_commit_does_not_publish_partial_clip_and_recovers(self):
+        self.exercise_io_fault('fsync',__import__('errno').EROFS)
+
+    def test_unclean_stop_keeps_committed_clip_and_discards_partial(self):
+        old=self.pir_clip(cloud=False)
+        self.assertTrue(sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record 0 start')['ok'])
+        self.send_frames(self.frames);self.wait(lambda:self.local_status()['devices'][0]['recording']['frames']==15)
+        self.station.kill();self.station.wait(5);self.camera.close();self.camera=None
+        self.station=self.start_station();self.ready_remote()
+        self.storage_ready()
+        rows=sdk.request(self.station_socket,'if-serial SIM-EVENT-0001 record-list 0')['records']
+        self.assertEqual([r['id'] for r in rows],[old['id']]);self.assertFalse(list((self.root/'station/recordings').glob('vrec-*.part')))
+
 
 if __name__=='__main__':
     suite=unittest.TestSuite(StorageTests(n) for n in sorted(StorageTests.__dict__) if n.startswith('test_'))

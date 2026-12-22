@@ -35,6 +35,12 @@ int http_parse(const uint8_t *data, size_t n, struct http_request *r) {
         } else if (!strcasecmp(line,"Host")) {
             if (has_host || strlen(colon)>=sizeof(r->host)) return -1;
             has_host=true; strcpy(r->host,colon);
+        } else if (!strcasecmp(line,"X-Vava-Ingress-Key")) {
+            if (r->ingress_key[0] || strlen(colon)!=64) return -1;
+            strcpy(r->ingress_key,colon);
+        } else if (!strcasecmp(line,"X-Vava-Ingress-User")) {
+            if (r->ingress_user[0] || !*colon || strlen(colon)>=sizeof(r->ingress_user)) return -1;
+            strcpy(r->ingress_user,colon);
         } else if (!strcasecmp(line,"Origin")) {
             if (r->has_origin || !*colon || strlen(colon)>=sizeof(r->origin)) return -1;
             r->has_origin=true; strcpy(r->origin,colon);

@@ -1,7 +1,7 @@
 # Build context: the vava-cam-pro repository root.
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libsqlite3-dev libavformat-dev libavcodec-dev libswresample-dev libavutil-dev ca-certificates \
+    build-essential cmake pkg-config libssl-dev libsqlite3-dev libavformat-dev libavcodec-dev libswresample-dev libavutil-dev libswscale-dev libcurl4-openssl-dev ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 COPY CMakeLists.txt ./
@@ -16,7 +16,7 @@ RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=MinSizeRel \
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 libsqlite3-0 ffmpeg ca-certificates \
+    libssl3 libsqlite3-0 libcurl4 ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 vava && useradd --uid 10001 --gid vava --no-create-home vava
 COPY --from=build /stage/usr/ /usr/

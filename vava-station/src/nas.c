@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
@@ -26,6 +27,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <mntent.h>
+#include <sys/mount.h>
 #include <sys/vfs.h>
 #endif
 extern char **environ;
@@ -50,7 +52,13 @@ bool nas_config_valid(const struct nas_config *c) {
 static int private_file(int dir,const char *name,int flags,bool local_owner) {
     int fd=openat(dir,name,flags|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK,0600); struct stat st;
     if (fd<0) return -1;
-    if (fstat(fd,&st) || !S_ISREG(st.st_mode) || (local_owner && st.st_uid!=geteuid()) || (st.st_mode&0077) || st.st_nlink!=1) {
+    /* Appliance NFS servers can retain nlink=2 after link/unlink publication.
+     * Read-only archive opens cannot change another link's contents and every
+     * caller validates the descriptor/digest. Writable staging and local
+     * receipts must still have exactly one link before truncate/write. */
+    bool writable=(flags&O_ACCMODE)!=O_RDONLY;
+    if (fstat(fd,&st) || !S_ISREG(st.st_mode) || (local_owner && (st.st_uid!=geteuid() || (st.st_mode&0077))) ||
+        ((local_owner||writable) && st.st_nlink!=1)) {
         close(fd); errno=EINVAL; return -1;
     }
     return fd;
@@ -63,11 +71,30 @@ static bool exact(int fd,const void *data,size_t n) {
     uint8_t bytes[161]; if (n>160) return false;
     ssize_t k=pread(fd,bytes,n+1,0); return k==(ssize_t)n && !memcmp(bytes,data,n);
 }
+/* Some NAS exports synthesize 0777 and ignore chmod: access is governed by
+ * the server ACL. Still refuse symlinks and writable hard links, verify content, and publish
+ * with an atomic non-overwriting hard link. Never use replacing rename for a
+ * shared destination. Recover only our own interrupted same-inode publication. */
+static bool recover_publication(int dir,const char *part,const char *final){
+    struct stat a,b;if(fstatat(dir,part,&a,AT_SYMLINK_NOFOLLOW))return errno==ENOENT;
+    if(fstatat(dir,final,&b,AT_SYMLINK_NOFOLLOW))return errno==ENOENT;
+    if(!S_ISREG(a.st_mode)||!S_ISREG(b.st_mode))return false;
+    if(a.st_dev==b.st_dev&&a.st_ino==b.st_ino&&a.st_nlink==2&&b.st_nlink==2)return !unlinkat(dir,part,0)&&!fsync(dir);
+    return true; /* distinct files are checked against source digests below */
+}
+static bool publish_file(int dir,const char *part,const char *final){
+    if(linkat(dir,part,dir,final,0))return false;
+    return !unlinkat(dir,part,0)&&!fsync(dir);
+}
 static bool atomic_meta(int dir,const char *name,const void *data,size_t n,bool local_owner) {
     char tmp[128]; if (snprintf(tmp,sizeof(tmp),"%s.tmp",name)>=(int)sizeof(tmp)) return false;
+    if(!recover_publication(dir,tmp,name))return false;
     int fd=private_file(dir,tmp,O_WRONLY|O_CREAT,local_owner); if (fd<0) return false;
     bool ok=!ftruncate(fd,0) && write_all(fd,data,n) && !fsync(fd); if (close(fd)) ok=false;
-    if (ok) ok=!renameat(dir,tmp,dir,name) && !fsync(dir);
+    /* Private station receipts live on TF/USB too, including exFAT which has
+     * no hard links. Their protected directory permits atomic replacement;
+     * the shared NAS destination must still use non-overwriting publication. */
+    if (ok) ok=local_owner?(!renameat(dir,tmp,dir,name)&&!fsync(dir)):publish_file(dir,tmp,name);
     return ok;
 }
 static bool descriptor(const struct record_info *r,uint8_t data[128]) {
@@ -75,7 +102,8 @@ static bool descriptor(const struct record_info *r,uint8_t data[128]) {
     struct myvava_file f={.id=r->id,.size=(uint32_t)r->bytes,.unix_seconds=r->unix_seconds,
         .first_ms=r->first_ms,.last_ms=r->last_ms,.frames=(uint32_t)r->frames,.audio_frames=(uint32_t)r->audio_frames,
         .sample_rate=r->sample_rate,.channels=(uint8_t)r->channels,.slot=(uint8_t)r->slot,.stream=(uint8_t)r->stream,
-        .pir=r->pir,.clock_valid=r->clock_valid};
+        .pir=r->pir,.clock_valid=r->clock_valid,.file_type=r->file_type,
+        .detection_flags=(r->detection_reported?1:0)|(r->detection_reported&&r->detection_result==1?2:0),.detection_type=r->detection_type};
     memcpy(f.sha256,r->sha256,32); memcpy(f.serial,r->serial,32); return myvava_file_encode(data,&f);
 }
 static bool receipt(struct nas *n,const struct record_info *r,const uint8_t *desc,bool save) {
@@ -311,9 +339,7 @@ bool nas_action(struct nas *n,unsigned slot,const char *serial,uint64_t id,const
  * source descriptor. NFS syscalls, including mount, never run on the core loop. */
 static bool mounted(const struct nas_config *c,bool prepare) {
     struct stat st;
-    if(prepare&&!c->lab_local&&lstat(c->mount_dir,&st)&&errno==ENOENT&&mkdir(c->mount_dir,0700))return false;
-    if (lstat(c->mount_dir,&st) || !S_ISDIR(st.st_mode)) return false;
-    if (c->lab_local) return st.st_uid==geteuid() && !(st.st_mode&0022);
+    if (c->lab_local) return !lstat(c->mount_dir,&st) && S_ISDIR(st.st_mode) && st.st_uid==geteuid() && !(st.st_mode&0022);
 #ifdef __linux__
     char source[800]; snprintf(source,sizeof(source),strchr(c->host,':')?"[%s]:%s":"%s:%s",c->host,c->export_path);
     bool already=false,match=false; FILE *f=setmntent("/proc/self/mounts","r"); if (!f) return false;
@@ -323,6 +349,26 @@ static bool mounted(const struct nas_config *c,bool prepare) {
     }
     endmntent(f);
     if (already && !match) return false;
+    if (already) {
+        struct statfs fs;
+        int error=0;
+        if(lstat(c->mount_dir,&st))error=errno;
+        else if(!S_ISDIR(st.st_mode))return false;
+        else if(statfs(c->mount_dir,&fs))error=errno;
+        else return (unsigned long)fs.f_type==0x6969;
+        /* A server restart/re-export can invalidate the mounted root handle.
+         * Only prepare may repair an ESTALE, after matching the exact source
+         * above. It runs in the parent's tracked child with copies excluded
+         * (or before this copy writes anything). Normal unmount refuses busy
+         * mounts: never force/lazy-unmount, replace another target, or write to
+         * the bare mountpoint. Recheck the underlying directory before mount. */
+        if(!prepare||error!=ESTALE||umount2(c->mount_dir,0))return false;
+        already=false;
+    }
+    if(lstat(c->mount_dir,&st)){
+        if(!prepare||errno!=ENOENT||mkdir(c->mount_dir,0700)||lstat(c->mount_dir,&st))return false;
+    }
+    if(!S_ISDIR(st.st_mode))return false;
     if (!already) {
         if (!prepare || st.st_uid!=geteuid() || (st.st_mode&0022)) return false;
         DIR *dir=opendir(c->mount_dir); if (!dir) return false;
@@ -336,7 +382,7 @@ static bool mounted(const struct nas_config *c,bool prepare) {
         execv("/sbin/mount.nfs",(char *const *)mount_args); return false;
     }
 
-    struct statfs fs; return !statfs(c->mount_dir,&fs) && (unsigned long)fs.f_type==0x6969;
+    return false;
 #else
     (void)prepare; return false;
 #endif
@@ -368,40 +414,56 @@ int nas_admin_main(int argc,char **argv){
     if(!mounted(&c,prepare))return 21;if(prepare)return 0;
     int root=archive_root(&c);if(root<0)return 21;struct statvfs fs;
     if(fstatvfs(root,&fs)||!fs.f_frsize||fs.f_blocks>UINT64_MAX/fs.f_frsize||fs.f_bavail>UINT64_MAX/fs.f_frsize){close(root);return 26;}
-    char name[96];snprintf(name,sizeof(name),".myvava-probe-%s-%ld",c.station_id,(long)getpid());
-    int probe=openat(root,name,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);bool ok=probe>=0;
-    if(ok){const uint8_t data[]="myvava-nfs-probe";ok=write_all(probe,data,sizeof(data))&&!fsync(probe);if(close(probe))ok=false;if(unlinkat(root,name,0)||fsync(root))ok=false;}
-    close(root);if(!ok)return 22;
+    uint8_t random[12];char hex[25],name[96];if(RAND_bytes(random,sizeof(random))!=1){close(root);return 26;}
+    myvava_hex(random,sizeof(random),hex);snprintf(name,sizeof(name),".myvava-probe-%s",hex);
+    /* NFSv3 EXCLUSIVE CREATE is optional on several appliance servers. Atomic
+     * mkdir provides exclusive ownership of the probe namespace instead. */
+    if(mkdirat(root,name,0700)){int e=errno;close(root);return e==EACCES||e==EPERM?30:e==EROFS?31:22;}
+    int dir=openat(root,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    int probe=dir<0?-1:openat(dir,"probe",O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0600);struct stat st;
+    bool ok=probe>=0&&!fstat(probe,&st)&&S_ISREG(st.st_mode)&&st.st_nlink==1;int e=errno;
+    if(ok){const uint8_t data[]="myvava-nfs-probe";ok=write_all(probe,data,sizeof(data))&&!fsync(probe);e=errno;}
+    if(probe>=0&&close(probe)){ok=false;e=errno;}
+    if(dir>=0){if(unlinkat(dir,"probe",0)||fsync(dir)){ok=false;e=errno;}close(dir);}
+    if(unlinkat(root,name,AT_REMOVEDIR)||fsync(root)){ok=false;e=errno;}
+    close(root);if(!ok)return e==EACCES||e==EPERM?30:e==EROFS?31:e==EOPNOTSUPP?32:22;
     uint64_t capacity[2]={(uint64_t)fs.f_blocks*fs.f_frsize,(uint64_t)fs.f_bavail*fs.f_frsize};
     return write_all(3,(const uint8_t *)capacity,sizeof(capacity))?0:26;
 }
-static int subdir(int parent,const char *name) {
+static int subdir(int parent,const char *name,bool local) {
     if (mkdirat(parent,name,0700) && errno!=EEXIST) return -1;
     int fd=openat(parent,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC); if (fd<0) return -1;
-    struct stat st; if (fstat(fd,&st) || (st.st_mode&0077) || fsync(parent)) { close(fd); return -1; }
+    struct stat st; if (fstat(fd,&st) || (local&&(st.st_mode&0077)) || fsync(parent)) { close(fd); return -1; }
     return fd;
 }
-static bool verify(int fd,const struct myvava_file *f) {
-    struct stat st; if (fstat(fd,&st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size!=f->size) return false;
+struct archive_source { int fd;struct seal_reader *sealed; };
+static ssize_t source_read(void *arg,uint32_t offset,void *out,size_t size){
+    struct archive_source *s=arg;
+    return s->sealed?seal_reader_read(s->sealed,offset,out,size):pread(s->fd,out,size,(off_t)offset);
+}
+static bool verify_source(struct archive_source *source,const struct myvava_file *f) {
     EVP_MD_CTX *md=EVP_MD_CTX_new(); if (!md) return false;
     bool ok=EVP_DigestInit_ex(md,EVP_sha256(),NULL)==1; uint8_t buffer[65536],digest[32]; unsigned size=0;
     for (uint32_t off=0;ok && off<f->size;) {
         size_t len=f->size-off; if (len>sizeof(buffer)) len=sizeof(buffer);
-        ssize_t got=pread(fd,buffer,len,off); if (got<0 && errno==EINTR) continue;
-        ok=got>0 && EVP_DigestUpdate(md,buffer,(size_t)(got>0?got:0))==1; if (got>0) off+=(uint32_t)got;
+        ssize_t got=source_read(source,off,buffer,len); if (got<0 && errno==EINTR) continue;
+        ok=got>0 && (size_t)got<=len && EVP_DigestUpdate(md,buffer,(size_t)(got>0?got:0))==1; if (got>0) off+=(uint32_t)got;
     }
     ok=ok && EVP_DigestFinal_ex(md,digest,&size)==1 && size==32 && !memcmp(digest,f->sha256,32); EVP_MD_CTX_free(md); return ok;
 }
-/* The canonical TS and the browser/desktop-compatible MP4 are a pair. A
- * durable receipt is emitted only after both files and their manifests commit. */
+/* NAS follows the original station's role: export one playable MP4 from the
+ * local event recording. The original stays on TF/USB; no duplicate TS is
+ * published or used as a plaintext intermediate on either filesystem. */
 static bool mp4_digest(int fd,uint8_t digest[32],uint64_t *length){
     struct stat st;if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||st.st_size>MYVAVA_FILE_MAX+16u*1024*1024)return false;
     EVP_MD_CTX *md=EVP_MD_CTX_new();if(!md)return false;bool ok=EVP_DigestInit_ex(md,EVP_sha256(),NULL)==1;uint8_t b[65536];uint64_t off=0;
     while(ok&&off<(uint64_t)st.st_size){size_t want=(uint64_t)st.st_size-off;if(want>sizeof(b))want=sizeof(b);ssize_t got=pread(fd,b,want,(off_t)off);if(got<0&&errno==EINTR)continue;ok=got>0&&EVP_DigestUpdate(md,b,(size_t)(got>0?got:0))==1;if(got>0)off+=(uint64_t)got;}
     unsigned n=0;ok=ok&&EVP_DigestFinal_ex(md,digest,&n)==1&&n==32;EVP_MD_CTX_free(md);*length=(uint64_t)st.st_size;return ok;
 }
-static int ensure_mp4(int dir,const char *base,const char *ts,const struct myvava_file *f){
+static int ensure_mp4(int dir,const char *base,struct archive_source *source,const struct myvava_file *f){
     char final[96],part[96],meta[104];snprintf(final,sizeof(final),"%s.mp4",base);snprintf(part,sizeof(part),"%s.mp4.part",base);snprintf(meta,sizeof(meta),"%s.mp4.meta",base);
+    char meta_part[112];snprintf(meta_part,sizeof(meta_part),"%s.tmp",meta);
+    if(!recover_publication(dir,part,final)||!recover_publication(dir,meta_part,meta))return 24;
     uint8_t manifest[88]={0},old[89]={0},digest[32];memcpy(manifest,"MVMP4001",8);memcpy(manifest+8,f->sha256,32);uint64_t length=0;
     int prior=private_file(dir,final,O_RDONLY,false);bool exists=prior>=0;if(prior<0&&errno!=ENOENT)return 23;
     int marker=private_file(dir,meta,O_RDONLY,false);int marker_error=errno;
@@ -410,12 +472,12 @@ static int ensure_mp4(int dir,const char *base,const char *ts,const struct myvav
         uint64_t expected=0;for(unsigned i=0;i<8;++i)expected|=(uint64_t)old[72+i]<<(8*i);if(prior>=0)close(prior);return ok&&expected==length?0:23;
     }
     if(prior>=0)close(prior);if(marker_error!=ENOENT)return 24;
-    int input=private_file(dir,ts,O_RDONLY,false),output=private_file(dir,part,O_RDWR|O_CREAT,false);bool ok=input>=0&&output>=0;
-    if(ok)ok=!ftruncate(output,0)&&mp4_archive(input,output,f)&&!fsync(output)&&mp4_digest(output,digest,&length);
-    if(input>=0)close(input);if(output>=0&&close(output))ok=false;if(!ok)return 29;
+    int output=private_file(dir,part,O_RDWR|O_CREAT,false);if(output<0)return 25;
+    bool ok=!ftruncate(output,0)&&mp4_archive(source_read,source,output,f)&&!fsync(output)&&mp4_digest(output,digest,&length);
+    if(close(output))ok=false;if(!ok)return 29;
     memcpy(manifest+40,digest,32);for(unsigned i=0;i<8;++i)manifest[72+i]=(uint8_t)(length>>(8*i));vava_put32(manifest+84,vava_crc32(manifest,84));
     if(exists){prior=private_file(dir,final,O_RDONLY,false);uint8_t prior_digest[32];uint64_t prior_size=0;ok=prior>=0&&mp4_digest(prior,prior_digest,&prior_size)&&prior_size==length&&!memcmp(digest,prior_digest,32);if(prior>=0)close(prior);if(!ok)return 23;(void)unlinkat(dir,part,0);}
-    else if(renameat(dir,part,dir,final)||fsync(dir))return 24;
+    else if(!publish_file(dir,part,final))return 24;
     return atomic_meta(dir,meta,manifest,sizeof(manifest),false)?0:24;
 }
 int nas_copy_main(int argc,char **argv) {
@@ -430,14 +492,14 @@ int nas_copy_main(int argc,char **argv) {
     if (!mounted(&c,prepare)) return 21;
     if (prepare) return 0;
     int root=archive_root(&c); if (root<0) return 21;
-    int station=subdir(root,c.station_id); close(root); if (station<0) return 22;
+    int station=subdir(root,c.station_id,c.lab_local); close(root); if (station<0) return 22;
     char date[16]="unsynced",time_text[16]="unsynced";
     time_t stamp=(time_t)f.unix_seconds; struct tm utc;
     if (f.clock_valid) {
         if (stamp<0 || (uint64_t)stamp!=f.unix_seconds || !gmtime_r(&stamp,&utc) ||
             !strftime(date,sizeof(date),"%Y-%m-%d",&utc) || !strftime(time_text,sizeof(time_text),"%H%M%SZ",&utc)) { close(station); return 20; }
     }
-    int day=subdir(station,date); close(station); if (day<0) return 22;
+    int day=subdir(station,date,c.lab_local); close(station); if (day<0) return 22;
     char camera_name[96]; size_t cn=0; static const char digits[]="0123456789abcdef";
     for (size_t k=0;f.serial[k];++k) {
         unsigned char c=(unsigned char)f.serial[k];
@@ -445,35 +507,23 @@ int nas_copy_main(int argc,char **argv) {
         else camera_name[cn++]=(char)c;
     }
     camera_name[cn]=0;
-    int camera=subdir(day,camera_name); close(day); if (camera<0) return 22;
-    char base[80],final[96],part[96],meta[96];
+    int camera=subdir(day,camera_name,c.lab_local); close(day); if (camera<0) return 22;
+    char base[80],meta[96];
     snprintf(base,sizeof(base),"%s_%016" PRIx64 "_motion",time_text,f.id);
-    snprintf(final,sizeof(final),"%s.ts",base); snprintf(part,sizeof(part),"%s.part",base); snprintf(meta,sizeof(meta),"%s.meta",base);
+    snprintf(meta,sizeof(meta),"%s.meta",base);
+    char meta_part[104];snprintf(meta_part,sizeof(meta_part),"%s.tmp",meta);
+    if(!recover_publication(camera,meta_part,meta)){close(camera);return 24;}
     int prior=private_file(camera,meta,O_RDONLY,false);
-    if (prior>=0) { bool same=exact(prior,desc,128); close(prior); if (!same) { close(camera); return 23; } }
+    bool have_meta=prior>=0;
+    if (have_meta) { bool same=exact(prior,desc,128); close(prior); if (!same) { close(camera); return 23; } }
     else if (errno!=ENOENT) { close(camera); return 24; }
-    int fd=private_file(camera,final,O_RDONLY,false);
-    if (fd>=0) {
-        bool ok=verify(fd,&f); close(fd);
-        if (!ok) { close(camera); return 23; }
-        int marker=private_file(camera,meta,O_RDONLY,false);
-        if (marker>=0) { ok=exact(marker,desc,128); close(marker); }
-        else if (errno==ENOENT) ok=atomic_meta(camera,meta,desc,128,false);
-        else ok=false;
-        int mp4=ok?ensure_mp4(camera,base,final,&f):24;close(camera);return mp4;
-    } else if (errno!=ENOENT) { close(camera); return 23; }
-    fd=private_file(camera,part,O_RDWR|O_CREAT,false); if (fd<0) { close(camera); return 25; }
+    struct stat st;if(fstat(3,&st)||!S_ISREG(st.st_mode)){close(camera);return 11;}
     struct seal_keys *keys=NULL;struct seal_reader *sealed=NULL;
-    if(argc==9&&strcmp(argv[8],"-")){keys=seal_keys_load(argv[8]);if(keys)sealed=seal_reader_open(3,keys,f.id,f.size);if(!sealed){seal_keys_free(keys);close(fd);close(camera);return 11;}}
-    bool ok=!ftruncate(fd,0); uint8_t buffer[65536];
-    for (uint32_t off=0;ok && off<f.size;) {
-        size_t len=f.size-off; if (len>sizeof(buffer)) len=sizeof(buffer);
-        ssize_t got=sealed?seal_reader_read(sealed,off,buffer,len):pread(3,buffer,len,off); if (got<0 && errno==EINTR) continue;
-        ok=got>0 && write_all(fd,buffer,(size_t)(got>0?got:0)); if (got>0) off+=(uint32_t)got;
-    }
+    if(argc==9&&strcmp(argv[8],"-")){keys=seal_keys_load(argv[8]);if(keys)sealed=seal_reader_open(3,keys,f.id,f.size);if(!sealed){seal_keys_free(keys);close(camera);return 11;}}
+    else if(st.st_size<0||(uint64_t)st.st_size!=f.size){close(camera);return 26;}
+    struct archive_source source={3,sealed};
+    int result=verify_source(&source,&f)?ensure_mp4(camera,base,&source,&f):26;
     seal_reader_free(sealed);seal_keys_free(keys);
-    ok=ok && !fsync(fd) && verify(fd,&f); if (close(fd)) ok=false;
-    if (!ok) { close(camera); return 26; }
-    if (renameat(camera,part,camera,final) || fsync(camera) || !atomic_meta(camera,meta,desc,128,false)) { close(camera); return 24; }
-    int mp4=ensure_mp4(camera,base,final,&f);close(camera);return mp4;
+    if(!result&&!have_meta&&!atomic_meta(camera,meta,desc,128,false))result=24;
+    close(camera);return result;
 }

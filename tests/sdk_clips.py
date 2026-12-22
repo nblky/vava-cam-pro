@@ -174,6 +174,40 @@ class ClipTests(sdk.SDKTests):
         row = sdk.request(self.station_socket, "if-serial SIM-EVENT-0001 record-list 0")["records"][0]
         self.verify_clip(row, self.frames)
 
+    def check_shutdown_event(self, expected):
+        self.send_frames(self.frames)
+        self.wait(lambda: self.local_status()["devices"][0]["recording"]["frames"] == 15)
+        # Keep the camera connected so the service itself must finish the clip.
+        self.stop_proc(self.station)
+        self.camera.close(); self.camera = None
+        marker = self.root / "station/recordings" / ("vrec-" + self.record_id + ".evtmark")
+        marked_at_shutdown = marker.is_file()
+        self.proxy.drop_all = False
+        self.event_limit = 1024
+        self.station = self.start_station()
+        self.wait(lambda: marker.is_file())
+        self.drain_events()
+        events = (e["event"] for e in self.event_page()["events"])
+        kinds = [e["kind"] for e in events if e["related_id"] == self.record_id
+                 and e["kind"] in ("recording_committed", "recording_recovered")]
+        self.assertEqual(kinds, [expected])
+        self.assertEqual(marked_at_shutdown, expected == "recording_committed")
+
+    def test_shutdown_commits_event_only_once_after_restart(self):
+        self.begin()
+        self.check_shutdown_event("recording_committed")
+
+    def test_shutdown_with_full_spool_leaves_event_for_recovery(self):
+        self.stop_proc(self.station)
+        self.event_limit = 16
+        self.proxy.drop_all = True
+        self.station = self.start_station()
+        self.begin()
+        for i in range(20):
+            self.report(i)
+        self.wait(lambda: self.local_status()["event_spool"]["retained"] == self.event_limit)
+        self.check_shutdown_event("recording_recovered")
+
     def test_download_protects_file_and_rejects_truncated_source(self):
         self.begin()
         # Large bounded access units keep a local reader open while delete is requested.
@@ -289,9 +323,12 @@ class ClipTests(sdk.SDKTests):
         self.station = self.start_station()
         self.wait(lambda: self.try_request(self.station_socket, "status"))
         self.assertEqual(sdk.request(self.station_socket, "if-serial SIM-EVENT-0001 record-list 0")["total"], 0)
+        # Startup reclaims recognized, uncommitted staging files automatically;
+        # a subsequent explicit cleanup has nothing left to remove.
+        self.assertFalse(parts[0].exists())
         result = sdk.request(self.station_socket, "storage-cleanup")
         self.assertTrue(result["ok"])
-        self.assertGreater(result["removed_bytes"], 0)
+        self.assertEqual(result["removed_bytes"], 0)
         self.assertFalse(parts[0].exists())
 
     def test_adts_bundles_keep_sample_timing_and_have_limits(self):

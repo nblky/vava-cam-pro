@@ -1,13 +1,31 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {cameraName,nameArgument,mergeDraft,editDraft,commitDraft,discardDraft,batteryReading,batteryReportTime,telemetry,cameraOnline,reportedSetting,groupSettingKeys,configurationFieldLocked,reconcilePolicyDraft,recordingTrigger,recordingEnd,collectMedia}=require('../vava-server/web/app.js');
-const {createPairingFlow}=require('../vava-server/web/app.js');
-function pairingFixture(){
+const {cameraName,nameArgument,mergeDraft,editDraft,commitDraft,discardDraft,batteryReading,batteryReportTime,telemetry,cameraOnline,reportedSetting,settingEffectLimitation,groupSettingKeys,configurationFieldLocked,reconcilePolicyDraft,recordingTrigger,recordingEnd,collectMedia}=require('../vava-server/web/app.js');
+const {createPairingFlow,pairingTarget,pairingSteps,pairingPhase,localPairingHint,pirSummary,sleepPolicy,batteryCell,presenceBadge,presenceText}=require('../vava-server/web/app.js');
+const {localCameraActions,forgetResult,armRetryBlock}=require('../vava-server/web/app.js');
+test('manual PIR cannot retry an arming target even before a mode change is saved',()=>{
+ assert.match(armRetryBlock({managed:false},'on',true),/手动 PIR.*空闲休眠可单独设置/);
+ assert.doesNotMatch(armRetryBlock({managed:false},'diagnostic'),/单独设置/);
+ assert.match(armRetryBlock({managed:true},'diagnostic'),/停止布防托管/);
+ for(const mode of ['on','off','schedule'])assert.equal(armRetryBlock({managed:true},mode),'');
+});
+test('only a paired local camera permits an operator to wake and an admin to forget',()=>{
+ const actions=(role,local=true,local_pairing=true,paired=true)=>localCameraActions({user:{role},local},{network:{local_pairing}},{paired});
+ assert.deepEqual(actions(3),{wake:true,forget:true});assert.deepEqual(actions(2),{wake:true,forget:false});
+ for(const value of [actions(1),actions(3,false),actions(3,true,false),actions(3,true,true,false),actions('3'),localCameraActions()])
+  assert.deepEqual(value,{wake:false,forget:false});
+});
+test('forget requires a completed receipt explicitly ruling out a reset',()=>{
+ assert.equal(forgetResult({ok:true,camera_reset_sent:false,recordings_preserved:true}),true);
+ for(const result of [{ok:true},{ok:true,operation_id:'002'},{ok:true,camera_reset_sent:true},{ok:false,camera_reset_sent:false},{ok:true,camera_reset_sent:false,recordings_preserved:false},null])
+  assert.equal(forgetResult(result),false);
+});
+function pairingFixture(network){
  let time=0,p={id:'0000000000000001',phase:'completed',active:false,remaining_ms:0},failure=null,readHook=null;
  const calls=[],states=[];let dismissed=0;
  const client={stationId:'BASE_A',deviceBoot:()=> 'boot-a',command:async(name,args,options)=>{
   calls.push({name,args,options});
-  if(name==='status')return readHook?readHook():{ok:true,pairing:{...p}};
+  if(name==='status')return readHook?readHook():{ok:true,network,pairing:{...p}};
   if(failure)throw Error(failure);
   if(name==='pair-open'){p={id:'0000000000000002',phase:'opening_ap',active:true,remaining_ms:150000};return {ok:true,operation_id:p.id,window_seconds:120};}
   if(name==='pair-close'){p={...p,phase:'cancelled',active:false,remaining_ms:0};return {ok:true};}
@@ -24,6 +42,37 @@ test('Server pairing requests 120 seconds and starts a live countdown after AP r
  assert.equal(x.current.remainingSeconds,120);x.advance(1000);assert.equal(x.current.remainingSeconds,119);
  x.advance(119000);assert.equal(x.current.remainingSeconds,0);assert.equal(x.current.operation.active,true);
  x.set({id:x.current.id,phase:'expired',active:false,remaining_ms:0});await x.flow.poll();assert.equal(x.current.operation.phase,'expired');
+});
+test('L5 pairing offers a server registration window without asking the user for an AP helper',async()=>{
+ const x=pairingFixture({local_pairing:true,camera_bind:'192.168.12.34'});await x.flow.start();
+ assert.deepEqual(x.calls.find(c=>c.name==='pair-open').args,['180']);
+ assert.equal(x.current.local,true);assert.equal(x.current.host,'192.168.12.34');
+ const steps=pairingSteps(x.current.host);assert.match(steps,/HS03-Local/);assert.match(steps,/192\.168\.12\.34/);
+ assert.match(steps,/192\.168\.43\.2/);assert.doesNotMatch(steps,/OpenWrt|<input/);
+ assert.match(pairingPhase('credentials_sent',true),/编号/);assert.match(pairingPhase('credentials_sent',false),/网络/);
+ x.set({id:x.current.id,phase:'waiting_confirmation',active:true,remaining_ms:23000});await x.flow.poll();
+ assert.equal(x.current.remainingSeconds,23);assert.equal(x.current.operation.active,true);
+ assert.doesNotMatch(pairingPhase(x.current.operation.phase,true),/完成/);
+ x.set({id:x.current.id,phase:'completed',active:false,serial:'L5A'});await x.flow.poll();
+ assert.match(pairingPhase(x.current.operation.phase,true),/登记完成/);
+});
+test('L5 distinguishes timeouts before and after assignment, without guessing a Wi-Fi failure',()=>{
+ const host='192.168.12.34',p={phase:'expired',slot:-1};
+ assert.match(localPairingHint(p,host),/192\.168\.12\.34/);
+ assert.match(localPairingHint({...p,slot:1},host),/已分配编号/);
+ const rejected={...p,diagnostic:'mac_unavailable'};
+ assert.match(localPairingHint(rejected,host),/MAC/);
+ assert.match(localPairingHint({...p,phase:'waiting_camera',diagnostic:'identity_conflict'},host),/已有登记/);
+ assert.equal(localPairingHint({...rejected,phase:'completed'},host),'');
+ assert.equal(localPairingHint({...p,diagnostic:'unknown'},host),localPairingHint(p,host));
+});
+test('L5 setup only suggests a concrete, private LAN IPv4, never a proxy, wildcard or public address',()=>{
+ for(const bind of ['0.0.0.0','127.0.0.1','172.32.1.2','172.15.1.2','10.0.0.256','10.000.0.2','192.168.10.1:80','8.8.8.8','host','::1','',null,undefined])
+  assert.equal(pairingTarget({local_pairing:true,camera_bind:bind}).host,'');
+ for(const bind of ['10.0.0.2','172.16.0.1','172.31.14.9','192.168.1.2'])
+  assert.equal(pairingTarget({local_pairing:true,camera_bind:bind}).host,bind);
+ assert.equal(pairingTarget({camera_bind:'192.168.1.2'}).local,false);
+ assert.doesNotMatch(pairingSteps(''),/0\.0\.0\.0/);
 });
 test('Server pairing resumes the existing window without reopening or extending it',async()=>{
  const x=pairingFixture();x.set({id:'0000000000000005',phase:'waiting_camera',active:true,remaining_ms:45000});
@@ -101,11 +150,42 @@ test('saved PIR sensitivity and current MCU level use different reports',()=>{
  assert.equal(reportedSetting('arming','level',reports).value,'0');
  assert.equal(reportedSetting('arming','enabled',reports),null);
 });
+test('work-mode arming bit and command echo cannot establish physical PIR state',()=>{
+ const policy={enabled:true,managed:true,target_level:1,idle_seconds:45};
+ const reports={pir_config_42:{values:{mode_raw:1,sensitivity_raw:1,arming_raw:1},current_connection:true,age_ms:3000},
+    command_17:{values:{level_raw:1},current_connection:true,age_ms:20}};
+ const noLevel=pirSummary(policy,{reports});assert.equal(noLevel.level,'—');assert.equal(noLevel.mismatch,false);
+ reports.pir_level_30={values:{level_raw:0},current_connection:true,age_ms:1000};
+ const live=pirSummary(policy,{reports});assert.match(live.mode,/最佳监控.*高/);assert.equal(live.level,'撤防');
+ assert.match(live.target,/布防/);assert.equal(live.mismatch,true);assert.match(live.sleep,/45 秒/);
+ const manual=pirSummary({...policy,managed:false},{reports});assert.equal(manual.mismatch,false);
+ assert.match(manual.target,/未托管/);assert.match(manual.sleep,/关闭/);assert.match(sleepPolicy({...policy,idle_seconds:0}),/关闭/);
+ for(const name of ['pir-mode','pir-level']){
+   const pending=pirSummary(policy,{reports,operations:{[name]:{current_connection:true,sent_age_ms:500}}});
+   assert.equal(pending.mismatch,false);assert.match(pending.levelTime,/早于最近下发/);
+ }
+ reports.pir_level_30.current_connection=false;
+ const history=pirSummary(policy,{reports});assert.equal(history.mismatch,false);assert.match(history.levelTime,/历史连接/);
+});
 test('group retry selects only stored keys and PIR uses its protocol setting name',()=>{
  const desired={values:{mirror:3,volume:25,'pir-mode':{mode:0}}};
  assert.deepEqual(groupSettingKeys('image',[{key:'mirror'},{key:'ir'}],desired),['mirror']);
  assert.deepEqual(groupSettingKeys('pir',[{key:'mode'}],desired),['pir-mode']);
  assert.deepEqual(groupSettingKeys('audio',[{key:'volume'},{key:'playback-audio'}],desired),['volume']);
+});
+test('ineffective stock watermark control is locked and excluded from group retries without changing saved intent',()=>{
+ const camera={identity_report:{seen:true,hardware:'VA-HS03',firmware:'1.4.0.54',current_connection:false}};
+ const desired={values:{mirror:0,osd:0}},fields=[{key:'mirror'},{key:'osd'}];
+ assert.match(settingEffectLimitation('osd',camera),/无法.*关闭/);
+ assert.ok(configurationFieldLocked('image','osd',{}, {},camera));
+ assert.ok(!configurationFieldLocked('image','mirror',{}, {},camera));
+ assert.deepEqual(groupSettingKeys('image',fields,desired,camera),['mirror']);
+ assert.deepEqual(desired.values,{mirror:0,osd:0});
+ for(const identity of [{seen:false,hardware:'VA-HS03',firmware:'1.4.0.54'},{seen:true,hardware:'VA-HS03',firmware:'other'},{seen:true,hardware:'other',firmware:'1.4.0.54'}]){
+  assert.equal(settingEffectLimitation('osd',{identity_report:identity}),'');
+  assert.deepEqual(groupSettingKeys('image',fields,desired,{identity_report:identity}),['mirror','osd']);
+ }
+ assert.equal(settingEffectLimitation('osd',null),'');
 });
 test('PIR recordings and disarm completion use the backend event vocabulary',()=>{
  assert.equal(recordingTrigger('pir_first_connect'),'PIR 触发');assert.equal(recordingTrigger('manual'),'手动');
@@ -157,16 +237,34 @@ test('absent or malformed battery telemetry never becomes an empty battery or pe
 });
 test('charging uses the reported power byte and full charge requires external power',()=>{
  const d={heartbeat_age_ms:0,heartbeat_current:true,battery_raw:80,power_raw:1};
- assert.equal(telemetry(d),'充电中');
- assert.equal(telemetry({...d,battery_raw:100}),'已充满');
+ assert.equal(telemetry(d),'80% · 充电中');
+ assert.equal(telemetry({...d,battery_raw:100}),'100% · 已充满');
  assert.equal(telemetry({...d,battery_raw:100,power_raw:0}),'电量 100% · 报告时间未知');
- assert.equal(telemetry({...d,heartbeat_current:false}),'充电中');
- assert.equal(telemetry({...d,heartbeat_age_ms:15000}),'充电中');
+ assert.equal(telemetry({...d,heartbeat_current:false}),'80% · 上报时充电中 · 报告时间未知');
+ assert.equal(telemetry({...d,heartbeat_age_ms:15000}),'80% · 上报时充电中 · 报告时间未知');
  for(const power of [undefined,null,'1','0',true,false,2,255,-1,NaN]) {
   assert.equal(batteryReading({...d,power_raw:power}).charging,null);
   assert.equal(telemetry({...d,power_raw:power}),'电量 80% · 报告时间未知');
  }
  assert.equal(telemetry({...d,heartbeat_age_ms:-1}),'尚无电量报告');
+});
+test('charge estimates replace a held percentage only for the relevant charging report',()=>{
+ const d={paired:true,heartbeat_age_ms:10,heartbeat_current:true,battery_raw:85,power_raw:1,charge_percent:33};
+ assert.equal(telemetry(d),'33% · 充电中');
+ assert.match(batteryCell(d),/width="5\.61[0-9]*" height="8"/);
+ assert.match(telemetry({...d,heartbeat_current:false}),/^33% · 上报时充电中/);
+ assert.match(telemetry({...d,charge_percent:0}),/^0% · 充电中/);
+ for(const value of [null,undefined,100,-1,NaN,1.5,'33'])
+  assert.equal(telemetry({...d,charge_percent:value}),'85% · 充电中');
+ assert.equal(telemetry({...d,battery_raw:100}),'100% · 已充满');
+ const restored={...d,heartbeat_age_ms:-1,charge_percent:null,battery_samples:[
+   {at_ms:1794272463123,percent:85,power_raw:1,charge_percent:37}]};
+ assert.match(telemetry(restored),/^37% · 上报时充电中/);
+ for(const power_raw of [0,255]){
+  const current={...restored,heartbeat_age_ms:0,power_raw,charge_percent:33};
+  assert.equal(batteryReading(current).percent,85);
+  assert.doesNotMatch(batteryCell(current),/charging-mark/);
+ }
 });
 test('battery report time belongs to its station snapshot and does not advance during sleep',()=>{
  const d={heartbeat_age_ms:60000,heartbeat_current:false,battery_raw:40,power_raw:0};
@@ -180,7 +278,23 @@ test('battery report time belongs to its station snapshot and does not advance d
   assert.equal(batteryReportTime(d,invalid),null);
  assert.equal(batteryReportTime({...d,heartbeat_age_ms:-1},snapshot),null);
  assert.equal(batteryReportTime({...d,heartbeat_age_ms:1e20},snapshot),null);
- assert.equal(telemetry({...d,power_raw:1},snapshot),'充电中');
+ assert.match(telemetry({...d,power_raw:1},snapshot),/^40% · 上报时充电中 · \d{2}\/\d{2}/);
+ const stale=batteryCell({...d,power_raw:1},snapshot);
+ assert.match(stale,/上报时充电中/);assert.match(stale,/charging-mark/);assert.match(stale,/datetime=/);
+ assert.doesNotMatch(batteryCell(d,snapshot),/charging-mark|充电中/);
+});
+test('battery history survives restart without a current heartbeat and cannot override a new report',()=>{
+ const snapshot={clock_valid:true,unix_seconds:1794272523};
+ const sample={percent:100,power_raw:1,at_ms:1794272463123};
+ const d={paired:true,heartbeat_current:false,heartbeat_age_ms:-1,battery_raw:0,power_raw:0,battery_samples:[sample]};
+ assert.match(batteryCell(d,snapshot),/100% · 上报时已充满/);
+ assert.equal(batteryReportTime(d,snapshot),sample.at_ms);
+ assert.equal(batteryReading({...d,paired:false}),null);
+ assert.equal(batteryReading({...d,heartbeat_age_ms:100,battery_raw:255}),null);
+ const unplugged={...d,heartbeat_age_ms:100,heartbeat_current:true,battery_raw:91};
+ assert.doesNotMatch(batteryCell(unplugged,snapshot),/charging-mark|充电中|已充满/);
+ assert.equal(batteryReading(unplugged).percent,91);
+ assert.equal(batteryReading({...d,battery_samples:[{...sample,at_ms:0}]}),null);
 });
 function mediaReader(...chunks){return new ReadableStream({start(c){for(const bytes of chunks)c.enqueue(new Uint8Array(bytes));c.close();}}).getReader();}
 test('media keeps chunk order and reports exact transfer progress',async()=>{
@@ -225,4 +339,27 @@ test('charging cover uses reported battery fill and prefixes the charging label 
  assert.match(html,/70% · 充电中/);assert.match(html,/width="11\.9[0-9]*" height="8"/);assert.match(html,/charging-mark/);
  assert.doesNotMatch(html,/opacity="0\.35"/);
  assert.match(batteryCell({...d,battery_raw:100},snapshot),/100% · 已充满/);
+});
+
+test('local idle timer works without taking ownership of PIR while old remote policy stays compatible',()=>{
+ const p={enabled:true,managed:false,idle_seconds:15,target_level:1};
+ const local=pirSummary(p,{},true);assert.match(local.sleep,/空闲 15 秒后请求休眠/);assert.match(local.target,/手动 PIR/);
+ assert.match(sleepPolicy(p,false),/关闭/);assert.match(sleepPolicy({...p,idle_seconds:0},true),/关闭/);
+});
+test('unknown or expired power reports cannot paint a live low battery warning',()=>{
+ const d={battery_raw:15,power_raw:0,heartbeat_current:true,heartbeat_age_ms:1000,battery_low:true};
+ assert.match(telemetry(d),/低电量 15%/);assert.match(batteryCell(d),/battery-status low/);
+ for(const extra of [{battery_low:null},{battery_low:false},{heartbeat_age_ms:15000},{heartbeat_current:false},{power_raw:1},{power_raw:255}]){
+  assert.doesNotMatch(telemetry({...d,...extra}),/低电量/);assert.doesNotMatch(batteryCell({...d,...extra}),/battery-status low/);
+ }
+ const legacy={...d};delete legacy.battery_low;assert.match(batteryCell(legacy),/低电量/);
+});
+test('stale presence with a connection stays distinct from a confirmed offline event',()=>{
+ const d={paired:true,connections:[true,false,false],presence_age_ms:90000,presence_stale:true};
+ assert.match(presenceText(d),/报告过期.*90 秒前/);assert.match(presenceBadge(d),/已连接，状态待确认/);
+ assert.match(presenceBadge({...d,connections:[false,false,false]}),/离线/);
+ assert.match(presenceText({...d,presence_age_ms:180000}),/3 分钟前/);
+ assert.match(presenceText({...d,presence_age_ms:-1}),/尚无状态报告/);
+ assert.equal(presenceText({}), '');assert.equal(presenceText({presence_age_ms:null}), '');
+ assert.match(presenceBadge({...d,presence_stale:false,connections:[false,false,true]}),/在线/);
 });

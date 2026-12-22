@@ -18,7 +18,11 @@ int main(void){
     CHECK(seal_writer_finish(w));CHECK(!seal_writer_write(w,plain,1));seal_writer_free(w);CHECK(!fsync(fd));
     struct stat st;CHECK(!fstat(fd,&st)&&(uint64_t)st.st_size==seal_size(sizeof(plain)));
     struct seal_reader *r=seal_reader_open(fd,keys,987,sizeof(plain));CHECK(r);CHECK(seal_reader_read(r,0,out,sizeof(out))==(int)sizeof(out)&&!memcmp(out,plain,sizeof(out)));
+    CHECK(seal_reader_read(r,sizeof(plain),out,1)==0);
+    CHECK(seal_reader_read(r,sizeof(plain)+1,out,1)<0);CHECK(seal_reader_read(r,UINT64_MAX,out,1)<0);
+    CHECK(seal_reader_read(r,0,out,65537)<0);CHECK(seal_reader_read(r,0,out,0)<0);CHECK(seal_reader_read(r,0,NULL,1)<0);
     CHECK(seal_reader_read(r,4091,out,8931)==8931&&!memcmp(out,plain+4091,8931));CHECK(seal_reader_read(r,7,out,201)==201&&!memcmp(out,plain+7,201));CHECK(seal_reader_read(r,sizeof(plain)-17,out,100)==17&&!memcmp(out,plain+sizeof(plain)-17,17));seal_reader_free(r);
+    for(unsigned i=0;i<1000;++i){r=seal_reader_open(fd,keys,987,sizeof(plain));CHECK(r);CHECK(seal_reader_read(r,i%sizeof(plain),out,1)==1&&out[0]==plain[i%sizeof(plain)]);seal_reader_free(r);}
     CHECK(!seal_reader_open(fd,keys,988,sizeof(plain)));CHECK(!seal_reader_open(fd,keys,987,sizeof(plain)-1));
     CHECK(seal_keys_generate(other_path,false,second));struct seal_keys *other=seal_keys_load(other_path);CHECK(other&&!seal_reader_open(fd,other,987,sizeof(plain)));seal_keys_free(other);
     CHECK(seal_keys_generate(keys_path,true,second)&&strcmp(second,id));seal_keys_free(keys);keys=seal_keys_load(keys_path);CHECK(keys&&!strcmp(seal_keys_active(keys),second));r=seal_reader_open(fd,keys,987,sizeof(plain));CHECK(r);CHECK(seal_reader_read(r,0,out,sizeof(out))==(int)sizeof(out)&&!memcmp(out,plain,sizeof(out)));seal_reader_free(r);

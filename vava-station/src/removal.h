@@ -19,6 +19,8 @@ uint32_t removal_token(void);
 uint64_t removal_deadline(void);
 bool removal_operator_confirmed(void);
 bool removal_defaults_only(void);
+bool removal_local_only(void);
+bool removal_forget(unsigned slot,const char *serial,uint64_t wall);
 uint32_t removal_settings_revision(void);
 bool removal_json(char *out,size_t size,uint64_t now);
 #endif

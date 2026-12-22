@@ -4,7 +4,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	local record_keyring local_only pairing_serial archive_serial continuous_quality
+	local record_keyring record_encrypt local_only pairing_serial pair_camera_mac archive_serial continuous_quality
 	local enabled state_dir camera_bind ssid password_file storage_mount record_dir record_max_mb event_dir event_limit event_parent
 	local nas_host nas_export nas_mount
 	local time_offset_seconds ap_helper storage_real record_parent server_host server_port device_id server_key_file server_poll_ms
@@ -15,6 +15,7 @@ start_service() {
 	config_get camera_bind main camera_bind 172.26.168.1
 	config_get ssid main ssid VAVA-Local
 	config_get pairing_serial main pairing_serial
+	config_get pair_camera_mac main pair_camera_mac
 	config_get archive_serial main archive_serial
 	config_get_bool local_only main local_only 0
 	config_get_bool continuous_quality main continuous_quality 0
@@ -22,6 +23,7 @@ start_service() {
 	config_get storage_mount main storage_mount /mnt/vava
 	config_get record_dir main record_dir /mnt/vava/recordings
 	config_get record_max_mb main record_max_mb 512
+	config_get_bool record_encrypt main record_encrypt 1
 	config_get record_keyring main record_keyring /etc/vava/record-keys
 	[ -n "$record_keyring" ] && [ -f "$record_keyring/active" ] || { logger -t vava-agent 'recording keyring must be provisioned before enabling'; return 1; }
 	config_get event_dir main event_dir /mnt/vava/events
@@ -59,13 +61,14 @@ start_service() {
 	fi
 	procd_open_instance
 	procd_set_param command /usr/bin/vava-agent --state-dir "$state_dir" --bind "$camera_bind" \
-		--ssid "$ssid" --password-file "$password_file" --record-dir "$record_dir" --storage-mount "$storage_mount" --record-max-mb "$record_max_mb" --record-keyring "$record_keyring" \
+		--ssid "$ssid" --password-file "$password_file" --record-dir "$record_dir" --storage-mount "$storage_mount" --record-max-mb "$record_max_mb" --record-keyring "$record_keyring" --record-encrypt "$record_encrypt" \
 		--time-offset-seconds "$time_offset_seconds" --ap-helper "$ap_helper" \
 		--event-dir "$event_dir" --event-limit "$event_limit" --nas-mount "$nas_mount"
 	[ "$continuous_quality" = 0 ] || procd_append_param command --continuous-quality 1
 	[ "$local_only" = 1 ] || procd_append_param command --server-host "$server_host" --server-port "$server_port" \
 		--device-id "$device_id" --server-key-file "$server_key_file" --server-poll-ms "$server_poll_ms"
 	[ -z "$pairing_serial" ] || procd_append_param command --pairing-serial "$pairing_serial"
+	[ -z "$pair_camera_mac" ] || procd_append_param command --pair-camera-mac "$pair_camera_mac"
 	[ -z "$archive_serial" ] || procd_append_param command --archive-serial "$archive_serial"
 	[ -n "$nas_host" ] && procd_append_param command --nas-host "$nas_host" --nas-export "$nas_export" --nas-station-id "$device_id"
 	[ -f /tmp/vava-clock-synced ] && procd_append_param command --clock-valid

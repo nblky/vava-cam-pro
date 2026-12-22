@@ -9,7 +9,9 @@
 enum myvava_event_kind {
     MVE_BOOT=1, MVE_PAIR_STAGE, MVE_DETECTION, MVE_PIR_WAKE,
     MVE_RECORD_START, MVE_RECORD_STOP_REQUEST, MVE_GAP,
-    MVE_RECORD_COMMITTED, MVE_RECORD_FAILED, MVE_RECORD_RECOVERED
+    MVE_RECORD_COMMITTED, MVE_RECORD_FAILED, MVE_RECORD_RECOVERED,
+    /* Local journal only. Earlier remote servers accept kinds 1 through 10. */
+    MVE_CAMERA_LOW_BATTERY, MVE_CAMERA_OFFLINE
 };
 struct myvava_event {
     uint8_t origin[16];

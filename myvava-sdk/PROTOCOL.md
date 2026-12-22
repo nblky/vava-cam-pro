@@ -359,7 +359,8 @@ See docs/STORAGE.md for source commands and persistence.
 
 An empty media CON poll advertises elective CoAP option **65002**, one byte `2`.
 A supporting Server echoes it and sets byte 41 of the corresponding 48-byte
-lease record to `2`; bytes 42..47 stay zero. The SDK accepts this only with the
+lease record to `2`; byte 42 is the optional shared-source flag described below,
+and bytes 43..47 stay zero. The SDK accepts framing 2 only with the
 matching negotiation response. Missing support retains framing 1 for old TS/MP4
 leases. Framing is bound to a lease; DTLS reset discards leases and negotiation.
 
@@ -387,3 +388,18 @@ epoch, viewing lease and connection generation are distinct identities.
 
 Browser framing is separately defined in docs/LIVE.md; it
 is not a replacement for the authenticated UDP device transport.
+
+## Shared 1080P source (dev-nvr)
+
+Agent capability `shared_source_1080:true` enables byte 42 of a framing 2 lease:
+`0` retains the prior behavior; `1` requests a 1920×1080 source for Server-side
+sharing, transcoding and NVR. Other values, or a nonzero flag with framing 1,
+are invalid. The flag does not change packet size, reliability or DTLS protection.
+
+Agent correlates the current quality report or issues a temporary command 10
+for quality 0, without changing the persistent user preference. It waits for
+other setting operations and event recording, requires the matched reply and
+actual 1080P video dimensions, and does not replay a timed-out write. Failure
+blocks that lease; Server/player recovery creates a fresh lease. The Server
+shares one upstream per camera and applies each viewer's quality independently.
+This path requires both updated components; old Agents retain the legacy path.

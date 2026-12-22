@@ -11,10 +11,14 @@ define Package/vava-server
   SECTION:=net
   CATEGORY:=Network
   TITLE:=VAVA Home independent management server
-  DEPENDS:=+libpthread +libopenssl +@OPENSSL_WITH_DTLS +@OPENSSL_WITH_PSK +libsqlite3 +uci +PACKAGE_vava-server-continuous-media:libffmpeg-full
+  DEPENDS:=+libpthread +libopenssl +@OPENSSL_WITH_DTLS +@OPENSSL_WITH_PSK +libsqlite3 +uci +PACKAGE_vava-server-external-copy:libcurl +PACKAGE_vava-server-continuous-media:libffmpeg-full
 endef
 
 define Package/vava-server/config
+  config PACKAGE_vava-server-external-copy
+    bool "External HTTPS archive copies (libcurl)"
+    default n
+
   config PACKAGE_vava-server-continuous-media
     bool "Continuous quality switching (FFmpeg libraries)"
     default n
@@ -40,7 +44,8 @@ define Build/Prepare
 endef
 CMAKE_OPTIONS += -DBUILD_TESTING=OFF -DVAVA_SANITIZE=OFF \
 	-DVAVA_BUILD_AGENT=OFF -DVAVA_BUILD_SERVER=ON \
-	-DVAVA_LIVE_AV=$(if $(CONFIG_PACKAGE_vava-server-continuous-media),ON,OFF)
+	-DVAVA_LIVE_AV=$(if $(CONFIG_PACKAGE_vava-server-continuous-media),ON,OFF) \
+	-DVAVA_EXTERNAL_CURL=$(if $(CONFIG_PACKAGE_vava-server-external-copy),ON,OFF)
 
 define Package/vava-server/install
 	$(INSTALL_DIR) $(1)/usr/bin $(1)/etc/init.d $(1)/etc/config $(1)/etc/vava-server

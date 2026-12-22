@@ -22,11 +22,15 @@ enum upload_state { U_QUEUED,U_UPLOADING,U_COMMITTED,U_RETRY,U_FAILED,U_DESTINAT
 struct upload_row { bool present;uint64_t source_bytes;uint8_t source_sha256[32]; struct record_info info; enum upload_state state; uint32_t offset; uint64_t retry, export_id, expires; char error[40]; };
 struct uploader {
     pthread_t thread; pthread_mutex_t lock,policy_lock,reply_lock; pthread_cond_t wake;
-    bool stop, ready, inflight, answered, reset;
+    bool stop, ready, inflight, answered, reset, local;
     int dir;struct transfer_journal *journal;uint64_t storage_generation;
     uint8_t target[32];
     struct { char serial[32]; bool enabled; } policy[4];
+    bool rescan; /* protected by policy_lock */
     struct upload_row rows[RECORD_LIMIT],exports[EXPORT_LIMIT];
+    /* Protected by lock from selection through the final receipt write,
+     * including gaps between exchanges when no request is outstanding. */
+    struct upload_row *active;
     unsigned rate_kib; uint64_t send_after;
     struct record_info snapshot[RECORD_LIMIT];
     struct myvava_message request, answer, mailbox;
@@ -147,7 +151,7 @@ static bool peek(void *arg,struct myvava_message *m,uint8_t data[MYVAVA_FILE_PAY
         *m=u->request; memcpy(data,u->payload,m->length); m->data=data; u->inflight=true; ok=true;
         /* Background cloud uploads alone use the saved rate. Pace from the
          * actual departure, letting ACK time consume this chunk's budget. */
-        if(m->type==MYVAVA_FILE_DATA&&!(m->id>>63)&&u->rate_kib)
+        if(!u->local&&m->type==MYVAVA_FILE_DATA&&!(m->id>>63)&&u->rate_kib)
             u->send_after=myvava_millis()+(m->length*1000+u->rate_kib*1024-1)/(u->rate_kib*1024);
     }
     pthread_mutex_unlock(&u->lock); return ok;
@@ -232,9 +236,9 @@ static void transfer(struct uploader *u,unsigned index) {
                 status(u,index,U_FAILED,offset,"source_identity_changed"); recorder_reader_close(&reader); return;
             }
         }
-        /* Interactive TF fetches use negotiated batches; background cloud
-         * keeps its small paced exchanges so it can yield promptly. */
-        size_t maximum=saved.export_id&&u->file_batch?MYVAVA_FILE_BATCH_DATA_MAX:MYVAVA_FILE_DATA_MAX;
+        /* Both local copies and interactive fetches can use negotiated batches.
+         * Remote background uploads keep their paced, single-capsule exchanges. */
+        size_t maximum=(u->local||saved.export_id)&&u->file_batch?MYVAVA_FILE_BATCH_DATA_MAX:MYVAVA_FILE_DATA_MAX;
         size_t n=(size_t)(r.bytes-offset); if (n>maximum) n=maximum;
         int got=recorder_reader_read(&reader,offset,data+32,n);
         if (got!=(int)n) { status(u,index,U_RETRY,offset,"source_read_failed"); recorder_reader_close(&reader); return; }
@@ -282,72 +286,138 @@ static bool sync_storage(struct uploader *u){
     pthread_mutex_unlock(&u->lock);
     if(!ok){transfer_journal_close(stage->journal);if(stage->dir>=0)close(stage->dir);}free(stage);return ok;
 }
+/* Only the worker replaces the in-memory queue. Call with lock held. */
+static void load_page(struct uploader *u,unsigned count) {
+    struct record_info *records=u->snapshot;
+    for (unsigned i=0;i<RECORD_LIMIT;++i) u->rows[i].present=false;
+    for (unsigned k=0;k<count;++k) {
+        struct record_info *r=&records[k]; uint8_t v=0; for (unsigned i=0;i<32;++i) v|=r->upload_target[i];
+        if (!v) continue;
+        unsigned i=0; while (i<RECORD_LIMIT && !(u->rows[i].info.id==r->id && !memcmp(u->rows[i].info.sha256,r->sha256,32))) ++i;
+        if (i<RECORD_LIMIT) u->rows[i].present=true;
+    }
+    for (unsigned i=0;i<RECORD_LIMIT;++i) if (!u->rows[i].present) memset(&u->rows[i],0,sizeof(u->rows[i]));
+    for (unsigned k=0;k<count;++k) {
+        struct record_info *r=&records[k]; uint8_t v=0; for (unsigned i=0;i<32;++i) v|=r->upload_target[i];
+        if (!v) continue;
+        unsigned i=0; while (i<RECORD_LIMIT && u->rows[i].info.id!=r->id) ++i;
+        if (i<RECORD_LIMIT) continue;
+        for (i=0;i<RECORD_LIMIT && u->rows[i].present;++i) {}
+        if (i==RECORD_LIMIT) continue;
+        u->rows[i]=(struct upload_row){.present=true,.info=*r,.state=memcmp(r->upload_target,u->target,32)?U_DESTINATION:U_QUEUED};
+        if(!job_restore(u,&u->rows[i])){u->rows[i].state=U_FAILED;strcpy(u->rows[i].error,"transfer_journal_failed");}
+    }
+}
+static uint64_t maintain_history(struct uploader *u,uint64_t history_before) {
+    struct transfer_job history[16];unsigned hn=transfer_journal_scan(u->journal,history_before,history,16);
+    if(hn!=UINT32_MAX){for(unsigned h=0;h<hn;++h){struct transfer_job *j=&history[h];struct record_info info;
+        if((j->state==U_QUEUED||j->state==U_RETRY||j->state==U_UPLOADING||j->state==U_DESTINATION)&&recorder_available()&&!recorder_info(j->file.slot,j->file.serial,j->file.id,&info)&&recorder_storage_generation()==u->storage_generation){
+            j->state=U_EXPIRED;strcpy(j->error,"source_expired");(void)transfer_journal_put(u->journal,j);
+        }
+        if(transfer_journal_count(u->journal)>61440&&(j->state==2||j->state==6||j->state==7)&&recorder_available()&&!recorder_info(j->file.slot,j->file.serial,j->file.id,&info)&&recorder_storage_generation()==u->storage_generation){char receipt[40];snprintf(receipt,sizeof(receipt),"%016" PRIx64 ".done",j->file.id);if((!unlinkat(u->dir,receipt,0)||errno==ENOENT)&&!fsync(u->dir))(void)transfer_journal_delete(u->journal,j->file.id);}
+    }history_before=hn==16?history[hn-1].file.id:0;}
+    return history_before;
+}
 static void *worker(void *arg) {
-    struct uploader *u=arg; struct record_info *records=u->snapshot;
-    unsigned cursor=0;uint64_t before=0,history_before=0;
+    struct uploader *u=arg;
+    struct storage_summary last={0};
+    unsigned cursor=0,count=0;
+    uint64_t before=0,history_before=0,next_sweep=0,next_history=0;
+    bool page_loaded=false,full_scan=false,retry_pending=false;
     for (;;) {
         if(!sync_storage(u)){
-            before=history_before=0;pthread_mutex_lock(&u->lock);bool stop=u->stop;
+            before=history_before=next_sweep=next_history=0;page_loaded=false;last.generation=0;
+            pthread_mutex_lock(&u->lock);bool stop=u->stop;
             struct timespec until;clock_gettime(CLOCK_REALTIME,&until);++until.tv_sec;if(!stop)pthread_cond_timedwait(&u->wake,&u->lock,&until);
             pthread_mutex_unlock(&u->lock);if(stop)break;continue;
         }
-        uint64_t captured_generation;unsigned count=recorder_snapshot_generation(before,records,RECORD_LIMIT,&captured_generation);
+        /* Check the in-memory catalog before touching local storage. During
+         * idle periods revisit only the newest page in case a deletion and
+         * a new recording had exactly the same byte count. */
+        uint64_t captured_generation=u->storage_generation;
+        if(u->local){
+            struct storage_summary current=recorder_summary();
+            if(!current.available||current.generation!=captured_generation)continue;
+            pthread_mutex_lock(&u->policy_lock);
+            bool rescan=u->rescan;u->rescan=false;
+            pthread_mutex_unlock(&u->policy_lock);
+            uint64_t now=myvava_millis();
+            bool changed=last.generation!=current.generation||last.records!=current.records||
+                         (!current.active&&last.bytes!=current.bytes)||last.active>current.active;
+            if(last.generation!=current.generation)history_before=0;
+            if(changed)next_history=0;
+            if(rescan||changed||(!before&&now>=next_sweep)){
+                full_scan=rescan||changed||retry_pending;
+                retry_pending=false;
+                before=0;page_loaded=false;next_sweep=now+30000;
+            }
+            last=current;
+        }
+        if(!page_loaded)count=recorder_snapshot_generation(before,u->snapshot,RECORD_LIMIT,&captured_generation);
         pthread_mutex_lock(&u->lock);
         if(captured_generation!=u->storage_generation){pthread_mutex_unlock(&u->lock);continue;}
         if (u->stop) { pthread_mutex_unlock(&u->lock); break; }
-        for (unsigned i=0;i<RECORD_LIMIT;++i) u->rows[i].present=false;
-        for (unsigned k=0;k<count;++k) {
-            struct record_info *r=&records[k]; uint8_t v=0; for (unsigned i=0;i<32;++i) v|=r->upload_target[i];
-            if (!v) continue;
-            unsigned i=0; while (i<RECORD_LIMIT && !(u->rows[i].info.id==r->id && !memcmp(u->rows[i].info.sha256,r->sha256,32))) ++i;
-            if (i<RECORD_LIMIT) u->rows[i].present=true;
+        if(!page_loaded){load_page(u,count);page_loaded=u->local;}
+        if(!u->local||myvava_millis()>=next_history){
+            history_before=maintain_history(u,history_before);
+            /* Catalog changes restart maintenance immediately. A completed
+             * idle pass needs only an occasional consistency check. */
+            next_history=myvava_millis()+(history_before?1000:3600000);
         }
-        for (unsigned i=0;i<RECORD_LIMIT;++i) if (!u->rows[i].present) memset(&u->rows[i],0,sizeof(u->rows[i]));
-        for (unsigned k=0;k<count;++k) {
-            struct record_info *r=&records[k]; uint8_t v=0; for (unsigned i=0;i<32;++i) v|=r->upload_target[i];
-            if (!v) continue;
-            unsigned i=0; while (i<RECORD_LIMIT && u->rows[i].info.id!=r->id) ++i;
-            if (i<RECORD_LIMIT) continue;
-            for (i=0;i<RECORD_LIMIT && u->rows[i].present;++i) {}
-            if (i==RECORD_LIMIT) continue;
-            u->rows[i]=(struct upload_row){.present=true,.info=*r,.state=memcmp(r->upload_target,u->target,32)?U_DESTINATION:U_QUEUED};
-            if(!job_restore(u,&u->rows[i])){u->rows[i].state=U_FAILED;strcpy(u->rows[i].error,"transfer_journal_failed");}
-        }
-        struct transfer_job history[16];unsigned hn=transfer_journal_scan(u->journal,history_before,history,16);
-        if(hn!=UINT32_MAX){for(unsigned h=0;h<hn;++h){struct transfer_job *j=&history[h];struct record_info info;
-            if((j->state==U_QUEUED||j->state==U_RETRY||j->state==U_UPLOADING||j->state==U_DESTINATION)&&recorder_available()&&!recorder_info(j->file.slot,j->file.serial,j->file.id,&info)&&recorder_storage_generation()==u->storage_generation){
-                j->state=U_EXPIRED;strcpy(j->error,"source_expired");(void)transfer_journal_put(u->journal,j);
-            }
-            if(transfer_journal_count(u->journal)>61440&&(j->state==2||j->state==6||j->state==7)&&recorder_available()&&!recorder_info(j->file.slot,j->file.serial,j->file.id,&info)&&recorder_storage_generation()==u->storage_generation){char receipt[40];snprintf(receipt,sizeof(receipt),"%016" PRIx64 ".done",j->file.id);if((!unlinkat(u->dir,receipt,0)||errno==ENOENT)&&!fsync(u->dir))(void)transfer_journal_delete(u->journal,j->file.id);}
-        }history_before=hn==16?history[hn-1].file.id:0;}
         int selected=-1; uint64_t now=myvava_millis();
         for (unsigned k=0;k<RECORD_LIMIT+EXPORT_LIMIT;++k) {
             unsigned i=(cursor+k)%(RECORD_LIMIT+EXPORT_LIMIT); struct upload_row *row=row_at(u,i);
             if(row->export_id&&row->expires<=(uint64_t)time(NULL)&&(row->state==U_QUEUED||row->state==U_RETRY)){row->state=U_EXPIRED;strcpy(row->error,"export_expired");(void)export_save(u,row);}
-            if (row->present && row_allowed(u,i) && (row->state==U_QUEUED || (row->state==U_RETRY && now>=row->retry))) { selected=(int)i; cursor=(i+1)%(RECORD_LIMIT+EXPORT_LIMIT); break; }
+            if (row->present && (row->state==U_QUEUED || (row->state==U_RETRY && now>=row->retry)) && row_allowed(u,i)) { selected=(int)i; cursor=(i+1)%(RECORD_LIMIT+EXPORT_LIMIT); break; }
         }
-        pthread_mutex_unlock(&u->lock);
-        if (selected>=0) transfer(u,(unsigned)selected);
-        else {
-            before=count==RECORD_LIMIT?records[count-1].id:0;
+        if (selected>=0) {
+            u->active=row_at(u,(unsigned)selected);
+            pthread_mutex_unlock(&u->lock);
+            transfer(u,(unsigned)selected);
             pthread_mutex_lock(&u->lock);
+            u->active=NULL;
+        } else {
+            if(u->local&&full_scan){
+                for(unsigned i=0;i<RECORD_LIMIT;++i)
+                    if(u->rows[i].present&&u->rows[i].state==U_RETRY)retry_pending=true;
+                if(count<RECORD_LIMIT){full_scan=false;next_sweep=now+30000;}
+            }
+            before=(!u->local||full_scan)&&count==RECORD_LIMIT?u->snapshot[count-1].id:0;
+            if(before)page_loaded=false;
             struct timespec until; clock_gettime(CLOCK_REALTIME,&until); ++until.tv_sec;
             if (!u->stop) pthread_cond_timedwait(&u->wake,&u->lock,&until);
-            pthread_mutex_unlock(&u->lock);
         }
+        pthread_mutex_unlock(&u->lock);
     }
     return NULL;
+}
+static struct uploader *upload_init(const char *dest, const uint8_t key[32]);
+struct uploader *upload_local(const char *archive) {
+    char *dir=realpath(archive,NULL);
+    if (!dir) return NULL;
+    /* Local archive identity must remain stable across service restarts, but
+     * must never adopt an existing remote target's transfer journal. */
+    struct uploader *u=upload_init(dir,NULL);
+    free(dir);
+    return u;
 }
 struct uploader *upload_start(const char *record_dir,const struct myvava_config *cfg) {
     if (!cfg->host || !cfg->device_id || !cfg->key_file || !myvava_id_valid(cfg->device_id) || !cfg->port || cfg->port>65535) return NULL;
     uint8_t key[32]; if (!myvava_key_read(cfg->key_file,key)) return NULL;
-    struct uploader *u=calloc(1,sizeof(*u)); if (!u) return NULL;
+    (void)record_dir;
     char dest[512]; int n=snprintf(dest,sizeof(dest),"myvava-upload-v1\n%s\n%u\n%s\n",cfg->host,cfg->port,cfg->device_id);
+    struct uploader *u=n>0 && n<(int)sizeof(dest)?upload_init(dest,key):NULL;
+    memset(key,0,sizeof(key));
+    return u;
+}
+static struct uploader *upload_init(const char *dest, const uint8_t key[32]) {
+    struct uploader *u=calloc(1,sizeof(*u)); if (!u) return NULL;
     EVP_MD_CTX *md=EVP_MD_CTX_new(); unsigned length=0;
-    bool ok=md && n>0 && n<(int)sizeof(dest) && EVP_DigestInit_ex(md,EVP_sha256(),NULL)==1 &&
-        EVP_DigestUpdate(md,dest,(size_t)n)==1 && EVP_DigestUpdate(md,key,32)==1 && EVP_DigestFinal_ex(md,u->target,&length)==1 && length==32;
-    EVP_MD_CTX_free(md); memset(key,0,sizeof(key)); if (!ok) { free(u); return NULL; }
-    (void)record_dir;u->dir=-1;u->rate_kib=128;
+    bool ok=md && EVP_DigestInit_ex(md,EVP_sha256(),NULL)==1 &&
+        EVP_DigestUpdate(md,dest,strlen(dest))==1 && (!key || EVP_DigestUpdate(md,key,32)==1) &&
+        EVP_DigestFinal_ex(md,u->target,&length)==1 && length==32;
+    EVP_MD_CTX_free(md); if (!ok) { free(u); return NULL; }
+    u->dir=-1;u->rate_kib=128;u->local=key==NULL;
     u->channel=(struct myvava_file_channel){u,peek,answer,reset};
     if(pthread_mutex_init(&u->reply_lock,NULL))goto fail;
     if(pthread_mutex_init(&u->policy_lock,NULL)){pthread_mutex_destroy(&u->reply_lock);goto fail;}
@@ -368,7 +438,9 @@ bool upload_storage_ready(struct uploader *u){if(!u)return false;if(pthread_mute
 const struct myvava_file_channel *upload_channel(struct uploader *u) { return u?&u->channel:NULL; }
 void upload_policy(struct uploader *u,unsigned slot,const char *serial,bool enabled) {
     if (!u || slot>3 || strlen(serial)>=32) return;
-    pthread_mutex_lock(&u->policy_lock); strcpy(u->policy[slot].serial,serial); u->policy[slot].enabled=enabled;
+    pthread_mutex_lock(&u->policy_lock);
+    if(u->local&&enabled&&(!u->policy[slot].enabled||strcmp(u->policy[slot].serial,serial)))u->rescan=true;
+    strcpy(u->policy[slot].serial,serial); u->policy[slot].enabled=enabled;
     pthread_cond_signal(&u->wake); pthread_mutex_unlock(&u->policy_lock);
 }
 bool upload_json(struct uploader *u,unsigned slot,const char *serial,unsigned page,char *out,size_t size) {
@@ -395,7 +467,7 @@ static bool export_request(struct uploader *u,unsigned slot,const char *serial,u
             same=r->info.bytes==prefix->bytes&&!memcmp(r->info.sha256,prefix->sha256,32)&&r->state!=U_COMMITTED&&strcmp(r->error,"server_deleted_file");
             if(same&&(r->state==U_FAILED||r->state==U_CANCELLED||r->state==U_EXPIRED||r->state==U_RETRY)){
                 struct upload_row next=*r;next.state=U_QUEUED;next.expires=(uint64_t)time(NULL)+120;next.error[0]=0;
-                same=recorder_hold(slot,serial,source_id,next.expires)&&export_save(u,&next);if(same)*r=next;
+                same=u->active!=r&&recorder_hold(slot,serial,source_id,next.expires)&&export_save(u,&next);if(same)*r=next;
             }
         }
         pthread_cond_signal(&u->wake);pthread_mutex_unlock(&u->lock);return same;
@@ -406,7 +478,7 @@ static bool export_request(struct uploader *u,unsigned slot,const char *serial,u
      * after viewers re-fetch an expired server cache. Never reclaim active I/O. */
     if(i==end){uint64_t now=(uint64_t)time(NULL);
         for(unsigned k=begin;k<end;++k){struct upload_row *r=&u->exports[k];
-            if(now<1577836800||!r->expires||(!r->info.preview&&now<r->expires)||((u->ready||u->inflight)&&u->request.id==r->export_id))continue;
+            if(now<1577836800||!r->expires||(!r->info.preview&&now<r->expires)||u->active==r)continue;
             if(r->state!=U_COMMITTED&&r->state!=U_FAILED&&r->state!=U_CANCELLED&&r->state!=U_EXPIRED)continue;
             char name[40];snprintf(name,sizeof(name),"%016" PRIx64 ".export",r->export_id);
             if(unlinkat(u->dir,name,0)||fsync(u->dir))break;
@@ -429,6 +501,7 @@ bool upload_preview(struct uploader *u,unsigned slot,const char *serial,uint64_t
 bool upload_export_action(struct uploader *u,unsigned slot,const char *serial,uint64_t id,bool cancel){
     if(!u)return false;pthread_mutex_lock(&u->lock);if(!u->journal||u->storage_generation!=recorder_storage_generation()){pthread_mutex_unlock(&u->lock);return false;}bool ok=false;
     for(unsigned i=0;i<EXPORT_LIMIT;++i){struct upload_row *r=&u->exports[i];if(!r->present||r->export_id!=id||r->info.slot!=slot||strcmp(r->info.serial,serial))continue;
+        if(!cancel&&u->active==r)break;
         if(cancel&&r->state!=U_COMMITTED){struct upload_row next=*r;next.state=U_CANCELLED;strcpy(next.error,"user_cancelled");ok=export_save(u,&next);if(ok)*r=next;}
         else if(!cancel&&(r->state==U_FAILED||r->state==U_CANCELLED||r->state==U_EXPIRED||r->state==U_RETRY)&&!strcmp(r->error,"server_deleted_file")){ok=false;}
         else if(!cancel&&r->state!=U_DESTINATION&&r->state!=U_COMMITTED){struct record_info info;if(recorder_info(slot,serial,r->info.id,&info)&&info.bytes==r->info.bytes&&!memcmp(info.sha256,r->info.sha256,32)){struct upload_row next=*r;next.state=U_QUEUED;next.expires=(uint64_t)time(NULL)+3600;next.error[0]=0;ok=recorder_hold(slot,serial,next.info.id,next.expires)&&export_save(u,&next);if(ok)*r=next;}}
@@ -455,15 +528,19 @@ unsigned upload_get_rate(struct uploader *u){if(!u)return 0;pthread_mutex_lock(&
 bool upload_action(struct uploader *u,unsigned slot,const char *serial,uint64_t id,const char *action){
     if(!u)return false;pthread_mutex_lock(&u->lock);if(!u->journal||u->storage_generation!=recorder_storage_generation()){pthread_mutex_unlock(&u->lock);return false;}struct transfer_job j;bool ok=transfer_journal_get(u->journal,id,&j)==1&&j.file.slot==slot&&!strcmp(j.file.serial,serial);
     unsigned index=0;while(index<RECORD_LIMIT&&!(u->rows[index].present&&u->rows[index].info.id==id))++index;
+    if(index<RECORD_LIMIT&&u->active==&u->rows[index]&&strcmp(action,"cancel"))ok=false;
     struct record_info info;bool present=recorder_info(slot,serial,id,&info);
     if(ok&&!strcmp(action,"forget")){
-        ok=!present&&(j.state==U_COMMITTED||j.state==U_CANCELLED||j.state==U_EXPIRED||j.state==U_FAILED)&&!(u->ready&&u->request.id==id)&&transfer_journal_delete(u->journal,id);
+        ok=!present&&(j.state==U_COMMITTED||j.state==U_CANCELLED||j.state==U_EXPIRED||j.state==U_FAILED)&&transfer_journal_delete(u->journal,id);
         if(ok){char file[40];snprintf(file,sizeof(file),"%016" PRIx64 ".done",id);(void)unlinkat(u->dir,file,0);}
     }else if(ok){
         if(!strcmp(action,"cancel")&&j.state!=U_COMMITTED){j.state=U_CANCELLED;strcpy(j.error,"user_cancelled");}
         else if(!strcmp(action,"retry")&&j.state!=U_COMMITTED&&j.state!=U_DESTINATION&&strcmp(j.error,"server_deleted_file")&&present&&info.bytes==j.file.size&&!memcmp(info.sha256,j.file.sha256,32)&&!memcmp(j.target,u->target,32)){j.state=U_QUEUED;j.error[0]=0;j.retry_at=0;}
         else ok=false;
         if(ok)ok=transfer_journal_put(u->journal,&j);
+        if(ok&&u->local&&index==RECORD_LIMIT&&j.state==U_QUEUED){
+            pthread_mutex_lock(&u->policy_lock);u->rescan=true;pthread_mutex_unlock(&u->policy_lock);
+        }
         if(ok&&index<RECORD_LIMIT){u->rows[index].state=j.state;u->rows[index].retry=0;strcpy(u->rows[index].error,j.error);}
     }
     pthread_cond_signal(&u->wake);pthread_mutex_unlock(&u->lock);return ok;
@@ -471,8 +548,7 @@ bool upload_action(struct uploader *u,unsigned slot,const char *serial,uint64_t 
 bool upload_export_forget(struct uploader *u,unsigned slot,const char *serial,uint64_t id){
     if(!u)return false;pthread_mutex_lock(&u->lock);if(!u->journal||u->storage_generation!=recorder_storage_generation()){pthread_mutex_unlock(&u->lock);return false;}bool ok=false;
     for(unsigned i=0;i<EXPORT_LIMIT;++i){struct upload_row *r=&u->exports[i];if(!r->present||r->export_id!=id||r->info.slot!=slot||strcmp(r->info.serial,serial))continue;
-        /* A cancellation can still be settling an in-flight network request. */
-        if((u->ready||u->inflight)&&u->request.id==id)break;
+        if(u->active==r)break;
         if(r->state==U_COMMITTED||r->state==U_FAILED||r->state==U_CANCELLED||r->state==U_EXPIRED){
             char name[40];snprintf(name,sizeof(name),"%016" PRIx64 ".export",id);ok=!unlinkat(u->dir,name,0)&&!fsync(u->dir);
             if(ok){memset(r,0,sizeof(*r));snprintf(name,sizeof(name),"%016" PRIx64 ".done",id);(void)unlinkat(u->dir,name,0);}

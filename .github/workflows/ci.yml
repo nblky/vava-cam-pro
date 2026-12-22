@@ -9,6 +9,35 @@ permissions:
   contents: read
 
 jobs:
+  home-assistant:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      matrix:
+        ha: ['2026.10.0', '2026.11.1']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install target Home Assistant Core
+        run: python -m pip install "homeassistant==${{ matrix.ha }}"
+      - name: Install native camera test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libturbojpeg0
+          python - <<'PYCODE'
+          import importlib.util, json, subprocess, sys
+          from pathlib import Path
+          core = Path(importlib.util.find_spec('homeassistant').origin).parent
+          requirements = set()
+          for domain in ('camera', 'stream'):
+              manifest = json.loads((core/'components'/domain/'manifest.json').read_text())
+              requirements.update(manifest.get('requirements', []))
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', *sorted(requirements)])
+          PYCODE
+      - name: Test native integration in target Core
+        run: python tests/ha_native.py
   host:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -26,7 +55,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential clang cmake pkg-config libssl-dev libsqlite3-dev \
-            libavformat-dev libavcodec-dev libswresample-dev libavutil-dev ffmpeg
+            libavformat-dev libavcodec-dev libswresample-dev libavutil-dev libswscale-dev libcurl4-openssl-dev ffmpeg
           python -m pip install -r requirements-dev.txt
       - name: Check repository
         run: python tools/check_repository.py --history

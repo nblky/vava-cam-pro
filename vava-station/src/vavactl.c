@@ -25,6 +25,7 @@ int main(int argc, char **argv) {
     if (argc>2 && (!strcmp(argv[1],"--socket") || !strcmp(argv[1],"-s"))) { path=argv[2]; start=3; }
     if (argc<=start || !strcmp(argv[start],"--help")) {
         fprintf(stderr,"vavactl [-s SOCKET] status | list | pair-open SECONDS | pair-close\n"
+            "  pair-identify SECONDS | pair-review SECONDS | pair-candidates | pair-approve TICKET (local Agent only)\n"
             "  live SLOT | stop SLOT | wake SLOT | sleep SLOT | iframe SLOT\n"
             "  if-serial SERIAL remove SLOT (factory reset + unpair; retains recordings)\n"
             "  if-serial SERIAL reset SLOT (restore camera defaults; retains pairing and recordings)\n"
@@ -54,9 +55,12 @@ int main(int argc, char **argv) {
             "  record SLOT start|stop | record-list SLOT [PAGE] | record-get SLOT HEX_ID\n"
             "  record-query SLOT BEFORE_HEX GENERATION FROM_UNIX TO_UNIX (0 0: all times)\n"
             "  record-query-all BEFORE_HEX GENERATION FROM_UNIX TO_UNIX\n"
+            "  record-timeline SLOT GENERATION FROM_UNIX TO_UNIX\n"
+            "  record-timeline-all GENERATION FROM_UNIX TO_UNIX\n"
             "  record-preview SLOT SOURCE_HEX EXPORT_HEX\n"
             "  record-info SLOT HEX_ID | record-cameras [PAGE] | capabilities\n"
-            "  record-delete SLOT HEX_ID | storage-cleanup (remove abandoned recording files)\n"
+            "  record-delete SLOT HEX_ID [STORAGE_GENERATION] | record-get SLOT HEX_ID [STORAGE_GENERATION]\n"
+            "  storage-cleanup (remove abandoned recording files)\n"
             "  stream SLOT 0|1 | snapshot SLOT (H.264 stdout) | audio SLOT 8|9 (wire frames)\n"
             "  Use tools/media_client.py for JPEG conversion, AAC capture and talk input.\n");
         return argc<=start ? 2 : 0;

@@ -109,6 +109,9 @@ static void raw_epochs(void){
     uint8_t control[MYVAVA_CHUNK],bytes[128]={0};struct myvava_message poll={0};memcpy(poll.boot,boot,16);
     size_t n=mvm_store_control_version(s,"BASE_A",&poll,control,true);assert(n==MVM_CONTROL&&control[41]==2);
     struct mvm_client *c=mvm_client_new();assert(!mvm_client_control(c,control,n));assert(mvm_client_control_version(c,control,n,true));
+    mvm_store_source_lock(s,id,true);assert(mvm_store_control_version(s,"BASE_A",&poll,control,true)==MVM_CONTROL&&control[42]==1);
+    assert(!mvm_client_control(c,control,n));assert(mvm_client_control_version(c,control,n,true));struct mvm_lease leases[4];struct mvm_talk talk;mvm_client_snapshot(c,leases,&talk);assert(leases[0].source1080);
+    control[42]=2;assert(!mvm_client_control_version(c,control,n,true));control[42]=1;control[43]=1;assert(!mvm_client_control_version(c,control,n,true));control[43]=0;control[41]=1;assert(!mvm_client_control_version(c,control,n,true));
     assert(mvm_store_owner(s,"BASE_A",id,owner,&slot,serial)==200&&slot==0);
     struct mvm_sample *sample=malloc(sizeof(*sample)+128);
     struct myvava_message m={.id=id,.data=bytes,.total=sizeof(video),.length=32+sizeof(video)};memcpy(m.boot,boot,16);

@@ -109,10 +109,18 @@ unsigned record_index_query(unsigned slot,const char *serial,uint64_t before,uin
     for(unsigned i=count;i>0;--i){struct reference *ref=&refs[i-1];struct identity *owner=&owners[ref->identity];
         if(serial&&(owner->slot!=slot||strcmp(owner->serial,serial)))continue;
         struct record_info r;bool loaded=false;
-        if(to){if(!row(i-1,&r))return UINT32_MAX;loaded=true;if(!r.clock_valid||r.unix_seconds<from||r.unix_seconds>=to)continue;}
+        if(to){if(!row(i-1,&r))return UINT32_MAX;loaded=true;if(!r.clock_valid||!record_time_overlaps(r.unix_seconds,r.last_ms-r.first_ms,from,to))continue;}
         ++*total;if(before&&ref->id>=before)continue;
         if(n==cap){*more=true;continue;}
         if(!loaded&&!row(i-1,&r))return UINT32_MAX;out[n++]=r;
     }
     return n;
+}
+
+bool record_index_timeline(unsigned slot,const char *serial,struct record_timeline *t){
+    for(unsigned i=0;i<count;++i){struct identity *owner=&owners[refs[i].identity];
+        if(serial&&(owner->slot!=slot||strcmp(owner->serial,serial)))continue;
+        struct record_info r;if(!row(i,&r))return false;
+        record_timeline_add(t,r.unix_seconds,r.last_ms-r.first_ms,r.clock_valid,r.file_type);
+    }return true;
 }

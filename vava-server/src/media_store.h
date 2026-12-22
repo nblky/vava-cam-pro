@@ -3,6 +3,8 @@
 #include "media.h"
 struct mvm_store;
 struct mvm_store *mvm_store_new(void);
+void mvm_store_source_lock(struct mvm_store *,uint64_t,bool);
+void mvm_store_talk_enable(struct mvm_store *,uint64_t,bool);
 void mvm_store_free(struct mvm_store *);
 /* An all-zero boot revokes the station and releases its tracking entry. */
 void mvm_store_device(struct mvm_store *,const char *device,const uint8_t boot[16]);

@@ -18,7 +18,10 @@ struct record_info {
 };
 /* Configure before init. The keyring is immutable during this process. */
 bool recorder_keys(const char *directory);
+/* Configure new recordings before init; disabling retains keys for old files. */
+bool recorder_set_encryption(bool enabled);
 const char *recorder_keyring_path(void);
+/* Current write policy, not an assertion that every indexed clip is encrypted. */
 bool recorder_encrypted(void);
 const char *recorder_key_id(void);
 bool recorder_init(const char *dir, uint64_t quota);
@@ -48,7 +51,9 @@ bool recorder_data(unsigned slot, const void *data, size_t n, bool frame);
 bool recorder_frame(unsigned slot, bool audio, bool keyframe, uint64_t timestamp_ms,
                     const void *data, size_t n, const void *sps, size_t sps_n, const void *pps, size_t pps_n);
 /* Called by the storage worker after commit/rollback, outside the mutex.
- * Registered before init; recovered catalog rows are reported during init. */
+ * Register before init. For each accepted commit or recovery, the spool
+ * calls recorder_event_durable once the event is on disk. A failed clip
+ * has no catalog entry and needs no acknowledgment. */
 typedef bool (*record_complete_fn)(const struct record_info *, bool recovered, void *);
 void recorder_on_complete(record_complete_fn, void *);
 void recorder_event_durable(unsigned slot,const char *serial,uint64_t id,uint64_t generation);
@@ -62,6 +67,7 @@ bool recorder_list(unsigned slot, const char *serial, unsigned page, char *out, 
 bool recorder_identity(unsigned slot,const char *serial);
 bool recorder_cameras(unsigned page,char *out,size_t size);
 const char *recorder_query(unsigned slot,const char *serial,uint64_t before,uint64_t generation,uint64_t from,uint64_t to,char *out,size_t size);
+const char *recorder_timeline(unsigned slot,const char *serial,uint64_t generation,uint64_t from,uint64_t to,char *,size_t);
 const char *recorder_query_all(uint64_t before,uint64_t generation,uint64_t from,uint64_t to,char *out,size_t size);
 bool recorder_info_json(unsigned slot,const char *serial,uint64_t id,char *out,size_t size);
 /* NULL means deletion and both index updates are durable. */

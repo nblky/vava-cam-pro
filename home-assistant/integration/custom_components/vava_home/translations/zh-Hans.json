@@ -1,0 +1,149 @@
+{
+  "title": "VAVA Home",
+  "config": {
+    "step": {
+      "user": {
+        "title": "VAVA Home",
+        "description": "在 VAVA Home 的外部集成中创建凭据，可分别授权直播与设置。HA OS 应用地址为 http://local-vava-home:8081；外部 Server 使用其 HTTPS 地址。仪表盘封面不会唤醒摄像头。",
+        "data": {
+          "url": "Server 地址",
+          "token": "集成令牌"
+        }
+      },
+      "reconfigure": {
+        "title": "VAVA Home",
+        "description": "在 VAVA Home 的外部集成中创建凭据，可分别授权直播与设置。HA OS 应用地址为 http://local-vava-home:8081；外部 Server 使用其 HTTPS 地址。仪表盘封面不会唤醒摄像头。",
+        "data": {
+          "url": "Server 地址",
+          "token": "集成令牌"
+        }
+      },
+      "reauth_confirm": {
+        "title": "VAVA Home",
+        "description": "在 VAVA Home 的外部集成中创建凭据，可分别授权直播与设置。HA OS 应用地址为 http://local-vava-home:8081；外部 Server 使用其 HTTPS 地址。仪表盘封面不会唤醒摄像头。",
+        "data": {
+          "url": "Server 地址",
+          "token": "集成令牌"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "令牌格式无效、已撤销或没有权限。",
+      "cannot_connect": "无法连接或 Server 不支持此接口。",
+      "wrong_server": "此地址对应另一台 Server。请新建集成。"
+    },
+    "abort": {
+      "already_configured": "此 Server 已配置。",
+      "reauth_successful": "认证已更新。",
+      "reconfigure_successful": "连接已更新。"
+    }
+  },
+  "entity": {
+    "sensor": {
+      "battery": {
+        "name": "电量"
+      },
+      "reported_state": {
+        "name": "已报告状态"
+      },
+      "last_report": {
+        "name": "最后电量报告"
+      },
+      "storage_used": {
+        "name": "事件短片占用"
+      },
+      "clip_count": {
+        "name": "事件短片数量"
+      }
+    },
+    "binary_sensor": {
+      "connected": {
+        "name": "连接状态"
+      },
+      "charging": {
+        "name": "充电中"
+      },
+      "storage_problem": {
+        "name": "基站存储异常"
+      },
+      "event_gap": {
+        "name": "事件日志缺口"
+      }
+    },
+    "event": {
+      "detection": {
+        "name": "检测事件",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "movement": "检测到移动",
+              "human": "检测到人形",
+              "unclassified": "未分类检测"
+            }
+          }
+        }
+      }
+    },
+    "camera": {
+      "live": {
+        "name": "实时画面"
+      }
+    },
+    "select": {
+      "mode": {
+        "name": "工作模式",
+        "state": {
+          "battery": "续航优先",
+          "monitor": "最佳监控",
+          "custom": "自定义"
+        }
+      },
+      "sensitivity": {
+        "name": "灵敏度",
+        "state": {
+          "high": "高",
+          "middle": "中",
+          "low": "低"
+        }
+      },
+      "mirror": {
+        "name": "画面方向",
+        "state": {
+          "normal": "正常",
+          "horizontal": "水平镜像",
+          "vertical": "垂直翻转",
+          "both": "镜像并翻转"
+        }
+      },
+      "ir": {
+        "name": "红外协议策略",
+        "state": {
+          "policy_0": "协议策略 0",
+          "policy_1": "协议策略 1"
+        }
+      },
+      "antiflicker": {
+        "name": "抗闪烁"
+      }
+    },
+    "switch": {
+      "playback_audio": {
+        "name": "摄像头声音播放"
+      },
+      "detection_box": {
+        "name": "检测框"
+      }
+    },
+    "number": {
+      "volume": {
+        "name": "扬声器音量"
+      },
+      "clip_length": {
+        "name": "短片长度"
+      },
+      "retrigger_interval": {
+        "name": "再触发间隔"
+      }
+    }
+  }
+}

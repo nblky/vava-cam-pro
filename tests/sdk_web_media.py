@@ -15,6 +15,17 @@ class WebMediaTests(UploadTests,WebTests):
             self.server_extra=getattr(self,'server_extra',[])+['--media-ffmpeg',shutil.which('ffmpeg')]
         return WebTests.start_server(self)
 
+    def test_native_cached_image_obeys_vault_without_camera_wakeup(self):
+        self.pir_clip();self.committed();token=self.login()
+        code,credential,_=self.web('/api/v1/integration-credentials',{'name':'native-image','stations':'BASE_A','permissions':3},token)
+        self.assertEqual(code,200,credential)
+        path='/api/v1/integration/BASE_A/cameras/0/SIM-EVENT-0001/snapshot'
+        code,image,headers=self.web(path,token=credential['token'])
+        self.assertEqual(code,200,image);self.assertEqual(headers['Content-Type'],'image/jpeg');self.assertTrue(image.startswith(b'\xff\xd8'))
+        self.assertFalse(self.local_status()['devices'][0]['live_requested'])
+        self.assertEqual(self.web('/api/v1/recording-vault/setup',{'password':'Synthetic-Vault-Password-1'},token)[0],200)
+        self.assertEqual(self.web(path,token=credential['token'])[0],423)
+
     def test_authorized_download_mp4_playback_delete_and_tombstone(self):
         row=self.pir_clip();self.committed();token=self.login()
         root='/api/v1/devices/BASE_A/files/'+row['id']
